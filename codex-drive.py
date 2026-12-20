@@ -43,7 +43,19 @@ DEFAULT_SOCK = Path.home() / ".codex" / "app-server-control" / "app-server-contr
 CLIENT_NAME = "codex-bridge"
 CLIENT_VERSION = "0.1.0"
 
-EXIT_OK, EXIT_USAGE, EXIT_RPC, EXIT_EOF = 0, 2, 3, 4
+EXIT_OK, EXIT_USAGE, EXIT_RPC, EXIT_EOF, EXIT_TURN_FAILED, EXIT_TURN_INTERRUPTED = 0, 2, 3, 4, 5, 6
+
+# 桥能按协议回答的 server request 方法;其余一律回 -32601,避免把非审批请求
+# (如 account/chatgptAuthTokens/refresh、attestation/generate)错当成审批回 decision。
+APPROVAL_METHODS = {
+    "item/commandExecution/requestApproval",
+    "item/fileChange/requestApproval",
+    "item/permissions/requestApproval",
+    "item/tool/requestUserInput",
+    "mcpServer/elicitation/request",
+    "applyPatchApproval",
+    "execCommandApproval",
+}
 
 
 def now_hms():
@@ -331,8 +343,15 @@ class RunSession:
                     err_s = " error=%s" % _short(err.get("message") or json.dumps(err, ensure_ascii=False), 300)
                 else:
                     err_s = " error=%s" % _short(err, 300)
+            status = turn.get("status")
+            if status == "failed":
+                self.exit_code = EXIT_TURN_FAILED
+            elif status == "interrupted":
+                self.exit_code = EXIT_TURN_INTERRUPTED
+            elif status == "completed":
+                self.exit_code = EXIT_OK
             self.feed.line("TURN completed id=%s status=%s%s" % (
-                turn.get("id"), turn.get("status"), err_s))
+                turn.get("id"), status, err_s))
         elif method == "turn/diff/updated":
             diff = params.get("diff") or ""
             if self.thread_dir:
@@ -472,6 +491,10 @@ class RunSession:
             # 动态工具由 host 提供,桥不支持
             self.conn.fail_server_request(rpc_id, -32601, "dynamic tool calls unsupported by bridge")
             self.feed.line("TOOLCALL unsupported name=%s" % params.get("tool"))
+            return
+        if method not in APPROVAL_METHODS:
+            self.conn.fail_server_request(rpc_id, -32601, "unsupported server request: %s" % method)
+            self.feed.line("SERVER_REQUEST unsupported method=%s -> -32601" % method)
             return
 
         key = params.get("approvalId") or params.get("itemId") or str(rpc_id)
@@ -707,13 +730,23 @@ def network_sandbox_policy(base):
 
 
 def build_thread_params(args, for_resume=False):
+    """构造 thread/start|resume 参数。
+
+    新线程:未指定时套默认 workspace-write / on-request / user。
+    续跑:只发送用户显式指定的字段,避免静默覆盖线程已有策略。
+    """
     params = {}
     if args.cwd:
         params["cwd"] = str(Path(args.cwd).expanduser().resolve())
-    params["approvalPolicy"] = args.approval
-    params["approvalsReviewer"] = args.reviewer
-    if args.sandbox:
-        params["sandbox"] = args.sandbox
+    sandbox = args.sandbox if args.sandbox is not None else (None if for_resume else "workspace-write")
+    approval = args.approval if args.approval is not None else (None if for_resume else "on-request")
+    reviewer = args.reviewer if args.reviewer is not None else (None if for_resume else "user")
+    if sandbox is not None:
+        params["sandbox"] = sandbox
+    if approval is not None:
+        params["approvalPolicy"] = approval
+    if reviewer is not None:
+        params["approvalsReviewer"] = reviewer
     if args.model:
         params["model"] = args.model
     return params
@@ -747,12 +780,27 @@ def cmd_run(args):
         conn.initialize()
 
         if args.thread:
+            overrides = []
+            if args.sandbox is not None:
+                overrides.append("sandbox=%s" % args.sandbox)
+            if args.approval is not None:
+                overrides.append("approval=%s" % args.approval)
+            if args.reviewer is not None:
+                overrides.append("reviewer=%s" % args.reviewer)
+            if overrides:
+                session.feed.line("WARN explicit policy overrides on resume: %s" %
+                                  ", ".join(overrides))
             params = build_thread_params(args, for_resume=True)
             params["threadId"] = args.thread
             res = conn.request("thread/resume", params, timeout=120)
             thread = (res or {}).get("thread") or {}
             thread_id = thread.get("id") or args.thread
-            session.bind_thread(thread_id, {"resumed": True})
+            session.bind_thread(thread_id, {
+                "resumed": True,
+                "effective_sandbox": (res or {}).get("sandbox"),
+                "effective_approval_policy": (res or {}).get("approvalPolicy"),
+                "effective_approvals_reviewer": (res or {}).get("approvalsReviewer"),
+            })
             session.feed.line("THREAD resumed id=%s name=%s effort=%s status=%s" % (
                 thread_id, thread.get("name"),
                 res.get("reasoningEffort") or thread.get("reasoningEffort"),
@@ -769,7 +817,11 @@ def cmd_run(args):
             thread_id = thread.get("id")
             if not thread_id:
                 raise RpcError("thread/start 未返回 thread.id")
-            session.bind_thread(thread_id)
+            session.bind_thread(thread_id, {
+                "effective_sandbox": (res or {}).get("sandbox"),
+                "effective_approval_policy": (res or {}).get("approvalPolicy"),
+                "effective_approvals_reviewer": (res or {}).get("approvalsReviewer"),
+            })
             name = args.name or ("bridge/%s" % Path(args.cwd).expanduser().name)
             conn.request("thread/name/set", {"threadId": thread_id, "name": name})
             session.feed.line("THREAD created id=%s name=%s model=%s provider=%s effort=%s sandbox=%s" % (
@@ -798,6 +850,9 @@ def cmd_run(args):
             session.current_turn_id, args.effort or "(thread default)"))
 
         session.loop()
+    except RpcError as e:
+        session.feed.line("RPC_ERROR %s" % e)
+        session.exit_code = EXIT_RPC
     finally:
         session.cleanup()
         conn.close()
@@ -969,12 +1024,12 @@ def main(argv=None):
     r = sub.add_parser("run", help="启动/续跑一个 turn 并流式输出事件")
     r.add_argument("--thread", help="已有线程 id(续跑)")
     r.add_argument("--cwd", help="新线程工作目录")
-    r.add_argument("--sandbox", default="workspace-write",
-                   choices=["read-only", "workspace-write", "danger-full-access"])
-    r.add_argument("--approval", default="on-request",
-                   choices=["untrusted", "on-request", "never"])
-    r.add_argument("--reviewer", default="user",
-                   choices=["user", "auto_review", "guardian_subagent"])
+    r.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"],
+                   help="新线程默认 workspace-write;续跑时仅在显式指定时覆盖")
+    r.add_argument("--approval", choices=["untrusted", "on-request", "never"],
+                   help="新线程默认 on-request;续跑时仅在显式指定时覆盖")
+    r.add_argument("--reviewer", choices=["user", "auto_review", "guardian_subagent"],
+                   help="新线程默认 user;续跑时仅在显式指定时覆盖")
     r.add_argument("--model")
     r.add_argument("--effort")
     r.add_argument("--network", action="store_true",
@@ -993,7 +1048,7 @@ def main(argv=None):
     s = sub.add_parser("steer", help="向进行中的 turn 插话")
     s.add_argument("thread")
     s.add_argument("text")
-    s.add_argument("--direct", action="store_true", help="绕过 watcher 直连 daemon")
+    s.add_argument("--direct", action="store_true", help="绕过 watcher,用嵌入式 app-server 直接执行")
     s.add_argument("--force", action="store_true", help="允许操作非 bridge/ 线程")
     s.set_defaults(func=cmd_steer)
 

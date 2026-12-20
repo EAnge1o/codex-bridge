@@ -32,7 +32,7 @@ python3 codex-drive.py run --cwd DIR --prompt "..." --name bridge/<task> --watch
 # 跨进程续跑已有线程
 python3 codex-drive.py run --thread <id> --prompt "..."
 
-# 运行中控制(watcher 存活时经 mailbox,否则直连 daemon)
+# 运行中控制(watcher 存活时经 mailbox,否则用嵌入式 app-server 直接执行)
 python3 codex-drive.py steer <id> "文字"      # 同一 turn 内插话
 python3 codex-drive.py interrupt <id>          # 中断当前 turn
 python3 codex-drive.py compact <id>            # 手动压缩上下文
@@ -42,10 +42,17 @@ python3 codex-drive.py threads [--all]         # 列出线程(默认只看 bridg
 python3 codex-drive.py stop <id>               # 停 watcher
 ```
 
-常用参数:`--sandbox read-only|workspace-write|danger-full-access`(默认 workspace-write)、
-`--approval on-request|never|untrusted`(默认 on-request)、`--reviewer user`(审批送给我们)、
+常用参数:`--sandbox read-only|workspace-write|danger-full-access`(新线程默认 workspace-write)、
+`--approval on-request|never|untrusted`(新线程默认 on-request)、`--reviewer user`(新线程默认 user)、
 `--model`、`--effort`、`--network`、`--approval-timeout`(默认 120s,超时默认拒绝)、
 `--approval-mode ask|accept|deny`、`--verbose`、`--deltas`、`--stream-output`。
+
+## 续跑与退出码
+
+- `run --thread` **默认不覆盖**线程已有的 sandbox / approval / reviewer;
+  只有显式传 `--sandbox`/`--approval`/`--reviewer` 才覆盖,并会打印 `WARN ...`。
+- 退出码:`0` 正常;`2` 用法错误;`3` RPC 错误;`4` 连接中断;`5` turn failed;`6` turn interrupted。
+  `--watch` 模式以最后一个 turn 的状态为准。
 
 ## 指定模型与推理强度
 
@@ -153,3 +160,5 @@ codex exec review                                                  # 代码审�
 - 跨进程 `run --thread` 恢复并正确更新文件
 - 网络沙箱:`--network` 下沙箱内 `curl 127.0.0.1:3425` 返回 HTTP 200;不开时同一命令 EXIT=7(连本地网关也拦截)
 - 模型/强度:CLI 与 app-server 新建会话默认 `max`;显式 `--effort` 覆盖生效(一次误传 high 的案例已复盘)
+- 审计修复(2026-12-20):`run --thread` 不再静默覆盖策略;turn failed/interrupted → exit 5/6
+  (interrupt 场景实测 `WATCHER_EXIT=6`);未知 server request → `-32601`
