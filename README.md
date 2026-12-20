@@ -174,5 +174,16 @@ codex exec review                                                  # 代码审�
   (interrupt 场景实测 `WATCHER_EXIT=6`);未知 server request → `-32601`
 - P1 补全(2026-12-20):出站请求/prompt/usage 进入审计;meta 合并保留原始信息;
   `approvals/approve/wait` CLI 与 `--json-events`;mailbox 半行安全、stderr 落盘、
-  thread-id 校验、runs 目录 700/文件 600;审批 CLI 端到端实测通过(
+  thread-id 校验、runs 根目录与线程目录 700、文件(含 diff)600;审批 CLI 端到端实测通过(
   `wait --until approval` → `approve accept` → `wait --until turn_done` → exit 0)
+- 审计复核第二轮(2026-12-20):`main` 兜底 RpcError(所有 ctl 命令 exit 3,不再裸 traceback);
+  `turn-*.diff` 走安全写;直连 `steer/interrupt/compact` 也记出站审计;`status` 不再输出 preview;
+  `tests/` 与 GitHub Actions 落地
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+测试使用进程内假连接,不启动真实 codex、不消耗模型额度;CI 见 `.github/workflows/tests.yml`。

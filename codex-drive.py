@@ -488,7 +488,7 @@ class RunSession:
             if self.thread_dir:
                 p = self.thread_dir / ("turn-%s.diff" % params.get("turnId", "unknown"))
                 try:
-                    p.write_text(diff, encoding="utf-8")
+                    _write_secure(p, diff)
                 except OSError:
                     pass
             self.feed.line("DIFF updated %d chars (saved turn-%s.diff)" % (
@@ -1073,8 +1073,28 @@ def queue_mailbox(thread_id, op):
     thread_id = safe_thread_id(thread_id)
     d = RUNS_DIR / thread_id
     d.mkdir(parents=True, exist_ok=True)
-    with open(d / "mailbox.jsonl", "a", encoding="utf-8") as f:
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    mb = d / "mailbox.jsonl"
+    existed = mb.exists()
+    with open(mb, "a", encoding="utf-8") as f:
         f.write(json.dumps(op, ensure_ascii=False) + "\n")
+    if not existed:
+        try:
+            os.chmod(mb, 0o600)
+        except OSError:
+            pass
+
+
+def log_out_event(thread_id, method, params):
+    """ctl 直连路径的审计记录(线程目录存在时)。"""
+    thread_id = safe_thread_id(thread_id)
+    d = RUNS_DIR / thread_id
+    if d.is_dir():
+        _append_jsonl(d / "events.jsonl",
+                      {"ts": time.time(), "dir": "out", "method": method, "params": params})
 
 
 def ctl_connect():
@@ -1123,9 +1143,10 @@ def cmd_steer(args):
         tid = active_turn_id(conn, args.thread)
         if not tid:
             raise SystemExit("该线程当前没有进行中的 turn(用 run --thread 发送新消息)")
-        res = conn.request("turn/steer", {
-            "threadId": args.thread, "expectedTurnId": tid,
-            "input": [{"type": "text", "text": args.text}]})
+        params = {"threadId": args.thread, "expectedTurnId": tid,
+                  "input": [{"type": "text", "text": args.text}]}
+        log_out_event(args.thread, "turn/steer", params)
+        res = conn.request("turn/steer", params)
         print("steer accepted turn=%s" % (res or {}).get("turnId"))
     finally:
         conn.close()
@@ -1146,7 +1167,9 @@ def cmd_interrupt(args):
         if not tid:
             print("no active turn")
             return EXIT_OK
-        conn.request("turn/interrupt", {"threadId": args.thread, "turnId": tid})
+        params = {"threadId": args.thread, "turnId": tid}
+        log_out_event(args.thread, "turn/interrupt", params)
+        conn.request("turn/interrupt", params)
         print("interrupt requested turn=%s" % tid)
     finally:
         conn.close()
@@ -1163,7 +1186,9 @@ def cmd_compact(args):
     conn = ctl_connect()
     try:
         guard_thread(conn, args.thread, args.force)
-        conn.request("thread/compact/start", {"threadId": args.thread})
+        params = {"threadId": args.thread}
+        log_out_event(args.thread, "thread/compact/start", params)
+        conn.request("thread/compact/start", params)
         print("compact requested")
     finally:
         conn.close()
@@ -1191,7 +1216,7 @@ def cmd_status(args):
             "id": th.get("id"), "name": th.get("name"), "cwd": th.get("cwd"),
             "model": th.get("model"), "modelProvider": th.get("modelProvider"),
             "reasoningEffort": th.get("reasoningEffort"),
-            "status": th.get("status"), "preview": th.get("preview"),
+            "status": th.get("status"),
             "updatedAt": th.get("updatedAt"),
             "watcher_alive": watcher_alive(tid),
             "last_turn_status": st.get("last_turn_status"),
@@ -1393,7 +1418,15 @@ def main(argv=None):
 
     args = ap.parse_args(argv)
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    return args.func(args)
+    try:
+        os.chmod(RUNS_DIR, 0o700)
+    except OSError:
+        pass
+    try:
+        return args.func(args)
+    except RpcError as e:
+        eprint("RPC_ERROR %s" % e)
+        return EXIT_RPC
 
 
 if __name__ == "__main__":
