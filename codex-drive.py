@@ -31,6 +31,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -107,6 +108,19 @@ class RpcError(RuntimeError):
         self.err = err
 
 
+def codex_command():
+    """定位 codex 可执行文件:CODEX_BIN 优先,其次 PATH。
+
+    Windows 上 codex 是 .cmd 包装(npm shim),裸名字不会被 CreateProcess 解析,
+    必须用 shutil.which(遵循 PATHEXT)拿到完整路径。
+    """
+    exe = os.environ.get("CODEX_BIN")
+    if exe:
+        return [exe]
+    found = shutil.which("codex")
+    return [found] if found else ["codex"]
+
+
 class Conn:
     """与 app-server 的 JSON-RPC 连接。
 
@@ -115,10 +129,11 @@ class Conn:
     """
 
     def __init__(self):
-        cmd = ["codex", "app-server", "--listen", "stdio://"]
+        cmd = codex_command() + ["app-server", "--listen", "stdio://"]
         self.proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True, bufsize=1,
+            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+            bufsize=1,
         )
         self._next_id = 1
         self._waiters = {}          # id -> queue.Queue
@@ -206,9 +221,29 @@ class Conn:
         return res
 
     def close(self):
+        # 先关 stdin 让 app-server 优雅退出:强杀会留下 "already has an active writer"
+        # 的陈旧锁,该线程之后 thread/resume 全部失败(Windows 实测)。
         try:
-            self.proc.terminate()
-            self.proc.wait(timeout=5)
+            try:
+                self.proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                self.proc.wait(timeout=10)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+            if os.name == "nt":
+                # npm shim 是 cmd.exe -> node -> codex.exe 的进程树,terminate 只杀 shim,
+                # 必须按进程树终止,否则 app-server 子进程会成为孤儿。
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)],
+                               capture_output=True, text=True, timeout=10)
+            else:
+                self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
         except Exception:
             try:
                 self.proc.kill()
@@ -1058,13 +1093,45 @@ def cmd_run(args):
 
 # ---------------- ctl:一次性连接执行控制命令 ----------------
 
+def pid_alive(pid):
+    """跨平台进程存活检查。
+
+    Windows 上不能用 os.kill(pid, 0):os.kill 对任意 pid 直接调 TerminateProcess,
+    会把"检查"变成"杀死"。改用 OpenProcess + GetExitCodeProcess。
+    """
+    if os.name == "nt":
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p,
+                                                ctypes.POINTER(ctypes.c_ulong)]
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def watcher_alive(thread_id):
     thread_id = safe_thread_id(thread_id)
     pid_file = RUNS_DIR / thread_id / "watcher.pid"
     try:
         pid = int(pid_file.read_text().strip())
-        os.kill(pid, 0)
-        return pid
+        return pid if pid_alive(pid) else None
     except (OSError, ValueError):
         return None
 
@@ -1186,9 +1253,22 @@ def cmd_compact(args):
     conn = ctl_connect()
     try:
         guard_thread(conn, args.thread, args.force)
+        # thread/compact/start 要求线程已加载进当前 app-server;新起的嵌入式实例里
+        # 线程只是磁盘记录(codex 0.179 返回 "thread not found"),先 resume 加载。
+        log_out_event(args.thread, "thread/resume", {"threadId": args.thread})
+        conn.request("thread/resume", {"threadId": args.thread}, timeout=120)
         params = {"threadId": args.thread}
         log_out_event(args.thread, "thread/compact/start", params)
         conn.request("thread/compact/start", params)
+        # 等 compaction turn 结束再关闭连接,否则关 stdin 会中止压缩
+        deadline = time.time() + 180
+        while time.time() < deadline:
+            try:
+                msg = conn.notifications.get(timeout=1)
+            except queue.Empty:
+                continue
+            if msg.get("method") in ("thread/compacted", "turn/completed", "__eof__"):
+                break
         print("compact requested")
     finally:
         conn.close()
@@ -1328,6 +1408,14 @@ def cmd_wait(args):
 
 
 def main(argv=None):
+    if os.name == "nt":
+        # 中文 Windows 的默认管道编码是 cp936,agent 输出含 emoji 时 print 会抛
+        # UnicodeEncodeError;feed.log/events 本身始终以 UTF-8 落盘。
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(errors="replace")
+            except Exception:
+                pass
     ap = argparse.ArgumentParser(prog="codex-drive.py", description="Claude operator bridge for Codex app-server")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
