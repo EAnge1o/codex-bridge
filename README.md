@@ -54,8 +54,11 @@ python3 codex-drive.py stop <id>               # 停 watcher
 
 ## 续跑与退出码
 
-- `run --thread` **默认不覆盖**线程已有的 sandbox / approval / reviewer;
-  只有显式传 `--sandbox`/`--approval`/`--reviewer` 才覆盖,并会打印 `WARN ...`。
+- 续跑策略:`run --thread` 默认从 `runs/<id>/meta.json` 的 `effective_*` **恢复**线程上次生效的
+  sandbox / approval / reviewer;显式传 `--sandbox`/`--approval`/`--reviewer` 会覆盖并打印 `WARN ...`。
+  若 meta 缺失会打印 WARN——此时 codex 会把 resume 默认成 read-only。
+- `--network` 状态也会随 meta 恢复(networkAccess=true 时自动加 turn 级 `sandboxPolicy`);
+  显式 `--network` 优先。
 - 退出码:`0` 正常;`2` 用法错误;`3` RPC 错误;`4` 连接中断;`5` turn failed;`6` turn interrupted。
   `--watch` 模式以最后一个 turn 的状态为准。
 - `wait` 退出码:`0` 条件满足;`1` 超时;`4` watcher 消失。
@@ -180,6 +183,9 @@ codex exec review                                                  # 代码审�
 - 审计复核第二轮(2026-12-20):`main` 兜底 RpcError(所有 ctl 命令 exit 3,不再裸 traceback);
   `turn-*.diff` 走安全写;直连 `steer/interrupt/compact` 也记出站审计;`status` 不再输出 preview;
   `tests/` 与 GitHub Actions 落地
+- resume 策略保持(2026-12-20):确认 codex resume 省略 sandbox 会回落 read-only
+  (macOS 0.177.3 + Windows 0.179 实测);驱动改为从 meta 的 `effective_*` 恢复
+  sandbox/approval/reviewer 与 `--network`,真实线程 `turn_context` 实测出现 5 个 write entry
 
 ## Windows 部署(2026-12-20 实测)
 
@@ -202,8 +208,9 @@ provider 仍是 magpie 网关(`http://127.0.0.1:3425`)。
 
 Windows 上的行为差异:
 
-- `run --thread` 不带 `--sandbox` 时,本机实测线程会被重载为 **read-only**(新建时是 workspace-write)。
-  需要写文件时续跑请显式指定:`run --thread <id> --sandbox workspace-write --prompt ...`(会打印 WARN)。
+- codex 的 `thread/resume` 在省略 sandbox 时会回落到 **read-only**(macOS 0.177.3 与 Windows 0.179 均实测)。
+  驱动会从 `runs/<id>/meta.json` 自动恢复上次策略;若 meta 缺失会打印 WARN,
+  此时请显式传 `--sandbox workspace-write` 续跑。
 - 沙箱的文件限制生效(工作目录外写入触发审批),但 **networkAccess 在 Windows 未强制**:
   不开 `--network` 也能访问 127.0.0.1 和外网(实测 example.com HTTP 200),`--network` 目前是 no-op。
 - POSIX 权限位(目录 700 / 文件 600)在 Windows 不生效,对应的 2 个单测自动跳过。
@@ -215,4 +222,4 @@ python3 -m unittest discover -s tests -v
 ```
 
 测试使用进程内假连接,不启动真实 codex、不消耗模型额度;CI 见 `.github/workflows/tests.yml`。
-Windows 上共 20 个测试:18 通过、2 个 POSIX 权限测试跳过。
+Windows 上会跳过 2 个 POSIX 权限测试(其余测试跨平台)。
