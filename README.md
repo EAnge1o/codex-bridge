@@ -32,20 +32,32 @@ python3 codex-drive.py run --cwd DIR --prompt "..." --name bridge/<task> --watch
 # 跨进程续跑已有线程
 python3 codex-drive.py run --thread <id> --prompt "..."
 
-# 运行中控制(watcher 存活时经 mailbox,否则直连 daemon)
+# 运行中控制(watcher 存活时经 mailbox,否则用嵌入式 app-server 直接执行)
 python3 codex-drive.py steer <id> "文字"      # 同一 turn 内插话
 python3 codex-drive.py interrupt <id>          # 中断当前 turn
 python3 codex-drive.py compact <id>            # 手动压缩上下文
 python3 codex-drive.py send <id> "文字"        # 空闲线程开新 turn
 python3 codex-drive.py status <id>             # 线程状态
+python3 codex-drive.py approvals <id> [--json] # 待审批列表
+python3 codex-drive.py approve <id> <key> accept|decline [--reason ...]
+python3 codex-drive.py wait <id> --until turn_done|approval|idle [--timeout 600]
 python3 codex-drive.py threads [--all]         # 列出线程(默认只看 bridge/)
 python3 codex-drive.py stop <id>               # 停 watcher
 ```
 
-常用参数:`--sandbox read-only|workspace-write|danger-full-access`(默认 workspace-write)、
-`--approval on-request|never|untrusted`(默认 on-request)、`--reviewer user`(审批送给我们)、
+常用参数:`--sandbox read-only|workspace-write|danger-full-access`(新线程默认 workspace-write)、
+`--approval on-request|never|untrusted`(新线程默认 on-request)、`--reviewer user`(新线程默认 user)、
 `--model`、`--effort`、`--network`、`--approval-timeout`(默认 120s,超时默认拒绝)、
-`--approval-mode ask|accept|deny`、`--verbose`、`--deltas`、`--stream-output`。
+`--approval-mode ask|accept|deny`、`--json-events`(stdout 输出 NDJSON)、
+`--approval-timeout-input`(requestUserInput 超时,默认 300s)、`--verbose`、`--deltas`、`--stream-output`。
+
+## 续跑与退出码
+
+- `run --thread` **默认不覆盖**线程已有的 sandbox / approval / reviewer;
+  只有显式传 `--sandbox`/`--approval`/`--reviewer` 才覆盖,并会打印 `WARN ...`。
+- 退出码:`0` 正常;`2` 用法错误;`3` RPC 错误;`4` 连接中断;`5` turn failed;`6` turn interrupted。
+  `--watch` 模式以最后一个 turn 的状态为准。
+- `wait` 退出码:`0` 条件满足;`1` 超时;`4` watcher 消失。
 
 ## 指定模型与推理强度
 
@@ -81,7 +93,7 @@ python3 codex-drive.py stop <id>               # 停 watcher
 ## mailbox 指令(每行一个 JSON)
 
 ```json
-{"op":"approve","id":"<APPROVAL_REQ 里的 key>","decision":"accept|acceptForSession|decline|cancel"}
+{"op":"approve","id":"<APPROVAL_REQ 里的 key>","decision":"accept|acceptForSession|decline|cancel","reason":"可选"}
 {"op":"approve","id":"...","decision":"accept","answers":{"<questionId>":"..."}}
 {"op":"steer","text":"..."}
 {"op":"interrupt"}
@@ -92,6 +104,8 @@ python3 codex-drive.py stop <id>               # 停 watcher
 ```
 
 ## feed.log 事件速查
+
+时间戳为 ISO 格式(含日期,跨天可对齐)。`--json-events` 时 stdout 输出 NDJSON。
 
 | 行 | 含义 |
 |---|---|
@@ -104,7 +118,10 @@ python3 codex-drive.py stop <id>               # 停 watcher
 | `REASONING ...` | 推理摘要(截断 600 字符) |
 | `PLAN ...` | 计划更新 |
 | `APPROVAL_REQ key=... method=...` | 待审批请求(见下) |
-| `APPROVAL_SENT key=... decision=...` / `APPROVAL_TIMEOUT` | 审批结果 |
+| `APPROVAL_PENDING ... age= deadline_in=` | 审批超过 60s 的提醒 |
+| `APPROVAL_SENT key=... decision=...` / `APPROVAL_TIMEOUT` | 审批结果(可带 reason) |
+| `USAGE last in=... cached=... out=... total=...` | 每轮 token 用量(按 turn 去重) |
+| `SERVER STDERR ...` | 连接断开时 app-server stderr 尾部 |
 | `COMPACT requested` / `CONTEXT compacted` / `COMPACTED` | 压缩 |
 | `STEER accepted turn=` / `INTERRUPT requested` | 插话/中断 |
 | `ERROR willRetry=` / `WARN` | 错误与警告 |
@@ -153,3 +170,20 @@ codex exec review                                                  # 代码审�
 - 跨进程 `run --thread` 恢复并正确更新文件
 - 网络沙箱:`--network` 下沙箱内 `curl 127.0.0.1:3425` 返回 HTTP 200;不开时同一命令 EXIT=7(连本地网关也拦截)
 - 模型/强度:CLI 与 app-server 新建会话默认 `max`;显式 `--effort` 覆盖生效(一次误传 high 的案例已复盘)
+- 审计修复(2026-12-20):`run --thread` 不再静默覆盖策略;turn failed/interrupted → exit 5/6
+  (interrupt 场景实测 `WATCHER_EXIT=6`);未知 server request → `-32601`
+- P1 补全(2026-12-20):出站请求/prompt/usage 进入审计;meta 合并保留原始信息;
+  `approvals/approve/wait` CLI 与 `--json-events`;mailbox 半行安全、stderr 落盘、
+  thread-id 校验、runs 根目录与线程目录 700、文件(含 diff)600;审批 CLI 端到端实测通过(
+  `wait --until approval` → `approve accept` → `wait --until turn_done` → exit 0)
+- 审计复核第二轮(2026-12-20):`main` 兜底 RpcError(所有 ctl 命令 exit 3,不再裸 traceback);
+  `turn-*.diff` 走安全写;直连 `steer/interrupt/compact` 也记出站审计;`status` 不再输出 preview;
+  `tests/` 与 GitHub Actions 落地
+
+## 测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+测试使用进程内假连接,不启动真实 codex、不消耗模型额度;CI 见 `.github/workflows/tests.yml`。
