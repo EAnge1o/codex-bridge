@@ -6,6 +6,7 @@ Claude 扮演"用户/操作员":看实时事件流、中途插话、中断、触
 
 已验证环境:codex-cli 0.177.3(macOS x86_64),model provider 为本地 magpie 网关
 (`http://127.0.0.1:3425`,provider 配置在 `~/.codex/config.toml`)。
+Windows 11 + codex-cli 0.179.0 亦已实测通过(2026-12-20),差异见文末「Windows 部署」。
 
 ## 架构
 
@@ -180,6 +181,33 @@ codex exec review                                                  # 代码审�
   `turn-*.diff` 走安全写;直连 `steer/interrupt/compact` 也记出站审计;`status` 不再输出 preview;
   `tests/` 与 GitHub Actions 落地
 
+## Windows 部署(2026-12-20 实测)
+
+环境:Windows 11(Python 3.13.5)+ npm 全局 `@openai/codex@0.179.0` + Codex 桌面端共存,
+provider 仍是 magpie 网关(`http://127.0.0.1:3425`)。
+
+- **codex 可执行文件解析**:Windows 上 `codex` 是 npm 生成的 `codex.cmd`,裸名字不会被
+  CreateProcess(Popen)找到。驱动用 `shutil.which("codex")`(遵循 PATHEXT)解析;
+  也可用环境变量 `CODEX_BIN` 指定任意可执行文件。
+- **npm 安装修复**:若 `codex --version` 报 `Missing optional dependency @openai/codex-win32-x64`,
+  重装: `npm install -g @openai/codex@0.179.0`。
+- **管道编码**:JSON-RPC 管道固定 UTF-8(中文 Windows 默认 cp936 会破坏中文输出);
+  控制台输出用 `errors=replace`,避免 emoji 导致 print 崩溃。
+- **必须优雅关闭 app-server**:先关 stdin,最多等 10s,超时才 `taskkill /T /F`。
+  实测强杀会留下 `already has an active writer` 陈旧锁,该线程之后 `thread/resume` 永久失败;
+  优雅关闭后跨进程续跑正常(空闲和 turn 中途 stop 两种场景都验证过)。
+  若继承到这种线程:换新线程,或重启占用它的 Codex 进程,锁不会自己过期。
+- **watcher 存活检查**:不能用 `os.kill(pid, 0)`——Windows 上它会直接 TerminateProcess 杀掉 watcher;
+  改用 `OpenProcess` + `GetExitCodeProcess`。
+
+Windows 上的行为差异:
+
+- `run --thread` 不带 `--sandbox` 时,本机实测线程会被重载为 **read-only**(新建时是 workspace-write)。
+  需要写文件时续跑请显式指定:`run --thread <id> --sandbox workspace-write --prompt ...`(会打印 WARN)。
+- 沙箱的文件限制生效(工作目录外写入触发审批),但 **networkAccess 在 Windows 未强制**:
+  不开 `--network` 也能访问 127.0.0.1 和外网(实测 example.com HTTP 200),`--network` 目前是 no-op。
+- POSIX 权限位(目录 700 / 文件 600)在 Windows 不生效,对应的 2 个单测自动跳过。
+
 ## 测试
 
 ```bash
@@ -187,3 +215,4 @@ python3 -m unittest discover -s tests -v
 ```
 
 测试使用进程内假连接,不启动真实 codex、不消耗模型额度;CI 见 `.github/workflows/tests.yml`。
+Windows 上共 20 个测试:18 通过、2 个 POSIX 权限测试跳过。

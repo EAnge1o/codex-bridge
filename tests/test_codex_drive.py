@@ -175,6 +175,7 @@ class AuditTests(Base):
                             for e in events))
 
 
+@unittest.skipIf(os.name == "nt", "Windows 不实现 POSIX 权限位(chmod 只切换只读位)")
 class PermissionTests(Base):
     def test_thread_dir_and_files(self):
         s = self.bind()
@@ -224,6 +225,34 @@ class SafetyTests(Base):
         obj = json.loads(buf.getvalue().strip().splitlines()[-1])
         self.assertEqual(obj["text"], "ab\n  | c")
         self.assertIn("ts", obj)
+
+
+class RuntimeTests(Base):
+    def test_pid_alive_self(self):
+        self.assertTrue(cd.pid_alive(os.getpid()))
+
+    def test_pid_alive_bogus(self):
+        self.assertFalse(cd.pid_alive(2 ** 31 - 1))
+
+    def test_codex_command_env_override(self):
+        old = os.environ.get("CODEX_BIN")
+        os.environ["CODEX_BIN"] = r"C:\fake\codex.exe"
+        try:
+            self.assertEqual(cd.codex_command(), [r"C:\fake\codex.exe"])
+        finally:
+            if old is None:
+                os.environ.pop("CODEX_BIN", None)
+            else:
+                os.environ["CODEX_BIN"] = old
+
+    def test_codex_command_uses_which(self):
+        old = os.environ.pop("CODEX_BIN", None)
+        try:
+            found = cd.shutil.which("codex")
+            self.assertEqual(cd.codex_command(), [found] if found else ["codex"])
+        finally:
+            if old is not None:
+                os.environ["CODEX_BIN"] = old
 
 
 class CliTests(Base):
