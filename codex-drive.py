@@ -951,6 +951,55 @@ def network_sandbox_policy(base):
     return {"type": "workspaceWrite", "networkAccess": True}
 
 
+SANDBOX_MODE_BY_TYPE = {
+    "workspaceWrite": "workspace-write",
+    "readOnly": "read-only",
+    "dangerFullAccess": "danger-full-access",
+}
+
+
+def policy_mode(policy):
+    if isinstance(policy, dict):
+        return SANDBOX_MODE_BY_TYPE.get(policy.get("type"))
+    return None
+
+
+def resume_policy_params(thread_id):
+    """从 runs/<id>/meta.json 恢复上次生效的策略。
+
+    codex 的 thread/resume 在省略 sandbox 时会回落到 read-only,
+    因此续跑时必须显式发送记录过的策略,否则 workspace-write 线程会被降级。
+    返回 (thread_resume_params, turn_sandbox_policy, has_meta)。
+    """
+    if not isinstance(thread_id, str) or not THREAD_ID_RE.match(thread_id):
+        return {}, None, False
+    meta = _read_json(RUNS_DIR / thread_id.lower() / "meta.json") or {}
+    eff = meta.get("effective_sandbox")
+    params = {}
+    mode = policy_mode(eff)
+    if mode:
+        params["sandbox"] = mode
+    if meta.get("effective_approval_policy"):
+        params["approvalPolicy"] = meta["effective_approval_policy"]
+    if meta.get("effective_approvals_reviewer"):
+        params["approvalsReviewer"] = meta["effective_approvals_reviewer"]
+    turn_policy = None
+    wants_network = bool(meta.get("network")) or bool(
+        isinstance(eff, dict) and eff.get("networkAccess"))
+    if wants_network:
+        base = eff if isinstance(eff, dict) else {"type": "workspaceWrite"}
+        turn_policy = network_sandbox_policy(base)
+    return params, turn_policy, bool(eff is not None)
+
+
+def fill_missing(params, defaults):
+    """只填充用户没有显式指定的字段(显式参数优先)。"""
+    for k, v in defaults.items():
+        if k not in params:
+            params[k] = v
+    return params
+
+
 def build_thread_params(args, for_resume=False):
     """构造 thread/start|resume 参数。
 
@@ -1001,6 +1050,7 @@ def cmd_run(args):
         session.feed.line("INIT %s v%s" % (CLIENT_NAME, CLIENT_VERSION))
         conn.initialize()
 
+        restored_turn_policy = None
         if args.thread:
             overrides = []
             if args.sandbox is not None:
@@ -1013,6 +1063,14 @@ def cmd_run(args):
                 session.feed.line("WARN explicit policy overrides on resume: %s" %
                                   ", ".join(overrides))
             params = build_thread_params(args, for_resume=True)
+            restored, restored_turn_policy, has_meta = resume_policy_params(args.thread)
+            fill_missing(params, restored)
+            if restored:
+                session.feed.line("POLICY restored from meta: %s" %
+                                  json.dumps(restored, ensure_ascii=False))
+            else:
+                session.feed.line(
+                    "WARN no recorded policy in meta; codex defaults resume to read-only")
             params["threadId"] = args.thread
             res = conn.request("thread/resume", params, timeout=120)
             thread = (res or {}).get("thread") or {}
@@ -1072,6 +1130,10 @@ def cmd_run(args):
             turn_params["sandboxPolicy"] = network_sandbox_policy((res or {}).get("sandbox"))
             session.feed.line("NETWORK enabled sandboxPolicy=%s" %
                               json.dumps(turn_params["sandboxPolicy"], ensure_ascii=False))
+        elif restored_turn_policy:
+            turn_params["sandboxPolicy"] = restored_turn_policy
+            session.feed.line("NETWORK preserved from meta sandboxPolicy=%s" %
+                              json.dumps(restored_turn_policy, ensure_ascii=False))
         session.log_out("turn/start", turn_params)
         res = conn.request("turn/start", turn_params, timeout=120)
         turn = (res or {}).get("turn") or {}

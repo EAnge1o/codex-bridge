@@ -95,6 +95,43 @@ class ThreadParamsTests(Base):
         self.assertEqual(p, {"sandbox": "read-only"})
 
 
+class ResumePolicyTests(Base):
+    def _meta(self, **fields):
+        self.path(TID).mkdir(parents=True)
+        self.path(TID, "meta.json").write_text(json.dumps(fields))
+
+    def test_policy_mode_mapping(self):
+        self.assertEqual(cd.policy_mode({"type": "workspaceWrite"}), "workspace-write")
+        self.assertEqual(cd.policy_mode({"type": "readOnly"}), "read-only")
+        self.assertEqual(cd.policy_mode({"type": "dangerFullAccess"}), "danger-full-access")
+        self.assertIsNone(cd.policy_mode({}))
+
+    def test_restore_from_meta(self):
+        self._meta(effective_sandbox={"type": "workspaceWrite", "networkAccess": True},
+                   effective_approval_policy="never",
+                   effective_approvals_reviewer="auto_review",
+                   network=True)
+        params, turn_policy, has_meta = cd.resume_policy_params(TID)
+        self.assertEqual(params, {"sandbox": "workspace-write",
+                                  "approvalPolicy": "never",
+                                  "approvalsReviewer": "auto_review"})
+        self.assertTrue(has_meta)
+        self.assertEqual(turn_policy.get("type"), "workspaceWrite")
+        self.assertTrue(turn_policy.get("networkAccess"))
+
+    def test_no_meta(self):
+        self.assertEqual(cd.resume_policy_params(TID), ({}, None, False))
+
+    def test_invalid_thread_id_skips_meta(self):
+        self.assertEqual(cd.resume_policy_params("../evil"), ({}, None, False))
+
+    def test_explicit_flags_win(self):
+        merged = cd.fill_missing({"sandbox": "read-only"},
+                                 {"sandbox": "workspace-write",
+                                  "approvalPolicy": "never"})
+        self.assertEqual(merged, {"sandbox": "read-only", "approvalPolicy": "never"})
+
+
 class ExitCodeTests(Base):
     def test_turn_status_mapping(self):
         s = cd.RunSession(FakeConn(), make_args())
