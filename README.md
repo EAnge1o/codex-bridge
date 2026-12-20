@@ -1,225 +1,258 @@
-# codex-bridge — Claude 操作员操控 Codex
+# codex-bridge
 
-`codex-drive.py` 通过 **codex app-server JSON-RPC 协议(v2)** 实时操控本机 Codex CLI。
-Claude 扮演"用户/操作员":看实时事件流、中途插话、中断、触发压缩、代理审批,
-每轮结果独立验证后才算数。
+[![tests](https://github.com/EAnge1o/codex-bridge/actions/workflows/tests.yml/badge.svg)](https://github.com/EAnge1o/codex-bridge/actions/workflows/tests.yml)
+[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![python](https://img.shields.io/badge/python-3.9%2B-blue.svg)](#requirements)
+[![platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey.svg)](#platform-notes)
 
-已验证环境:codex-cli 0.177.3(macOS x86_64),model provider 为本地 magpie 网关
-(`http://127.0.0.1:3425`,provider 配置在 `~/.codex/config.toml`)。
-Windows 11 + codex-cli 0.179.0 亦已实测通过(2026-12-20),差异见文末「Windows 部署」。
+**English** | [简体中文](README.zh-CN.md)
 
-## 架构
+> Claude as the operator for Codex CLI: real-time review, mid-turn steering, approvals, compaction, and audit logs over the `codex app-server` protocol.
 
-- 每个 watcher 进程 spawn 一个 `codex app-server --listen stdio://` 子进程,
-  以换行分隔的 JSON-RPC 通信。线程持久化在 `~/.codex`,`thread/resume` 可跨进程续跑。
-- 运行目录 `runs/<thread-id>/`:
-  - `events.jsonl` — 全部原始消息(审计用)
-  - `feed.log` — 可读事件行(stdout 同款)
-  - `mailbox.jsonl` — 操作指令(Claude 追加,watcher 消费)
-  - `approvals.jsonl` — 审批请求与决定
-  - `watcher.pid` / `meta.json` / `turn-<id>.diff`
-- 注意:`codex app-server proxy` 实测不转发 JSONL,所以用嵌入式 `--listen stdio://`;
-  不需要依赖共享 daemon(`app-server daemon` 是桌面端/TUI 用的)。
+`codex-bridge` is a small, dependency-free Python driver that lets an AI supervisor
+(or a human operator) control a local [Codex CLI](https://github.com/openai/codex)
+session through its JSON-RPC app-server. It turns Codex from a one-shot executor into
+something you can watch, steer, interrupt, approve, compact, and resume — with a
+complete audit trail.
 
-## 命令速查
+Not affiliated with OpenAI or Anthropic. This is an operator wrapper around the public
+Codex CLI protocol.
 
-```bash
-# 新线程 + 一个 turn(前台流式,结束退出)
-python3 codex-drive.py run --cwd DIR --prompt "..." --name bridge/<task>
+---
 
-# 常驻 watcher(turn 结束后仍接受 mailbox 指令)
-python3 codex-drive.py run --cwd DIR --prompt "..." --name bridge/<task> --watch
+## Why
 
-# 跨进程续跑已有线程
-python3 codex-drive.py run --thread <id> --prompt "..."
+Codex CLI executes well, but its headless paths are limited:
 
-# 运行中控制(watcher 存活时经 mailbox,否则用嵌入式 app-server 直接执行)
-python3 codex-drive.py steer <id> "文字"      # 同一 turn 内插话
-python3 codex-drive.py interrupt <id>          # 中断当前 turn
-python3 codex-drive.py compact <id>            # 手动压缩上下文
-python3 codex-drive.py send <id> "文字"        # 空闲线程开新 turn
-python3 codex-drive.py status <id>             # 线程状态
-python3 codex-drive.py approvals <id> [--json] # 待审批列表
-python3 codex-drive.py approve <id> <key> accept|decline [--reason ...]
-python3 codex-drive.py wait <id> --until turn_done|approval|idle [--timeout 600]
-python3 codex-drive.py threads [--all]         # 列出线程(默认只看 bridge/)
-python3 codex-drive.py stop <id>               # 停 watcher
+- `codex exec` cannot be steered mid-turn and cannot answer approval prompts programmatically.
+- There is no built-in operator-grade audit log of commands, diffs, approvals, and token usage.
+- Resuming a session can silently reset its sandbox policy.
+
+`codex-bridge` adds that control plane:
+
+| | |
+|---|---|
+| 🔎 **Real-time review** | Commands, file changes, reasoning summaries, and messages stream into a readable feed. |
+| 🕹 **Mid-turn steering** | `turn/steer` injects guidance without starting a new turn. |
+| ⏹ **Interrupt / compact** | Stop a runaway turn; compact context on demand. |
+| 🛡 **Approval proxy** | Command / file-change / permission requests go to the operator; timeouts fail closed. |
+| ♻️ **Policy-safe resume** | Continue a thread across processes without losing sandbox / approval settings. |
+| 🧾 **Auditability** | Raw JSONL events, feed, diffs, approvals, token usage, and state files. |
+
+## How it works
+
+```
+                    shell commands (run / steer / approve / wait ...)
+  Claude / you  ──────────────────────────────────────────────┐
+                                                               ▼
+                                                    codex-drive.py
+                                                       │  JSON-RPC over stdio
+                                                       ▼
+                                              codex app-server (child)
+                                                       │
+                                                       ▼
+                                        persisted thread in ~/.codex
+
+  runs/<thread-id>/  events.jsonl · feed.log · mailbox.jsonl
+                     approvals.jsonl · state.json · pending.json
+                     meta.json · turn-<id>.diff · watcher.pid
 ```
 
-常用参数:`--sandbox read-only|workspace-write|danger-full-access`(新线程默认 workspace-write)、
-`--approval on-request|never|untrusted`(新线程默认 on-request)、`--reviewer user`(新线程默认 user)、
-`--model`、`--effort`、`--network`、`--approval-timeout`(默认 120s,超时默认拒绝)、
-`--approval-mode ask|accept|deny`、`--json-events`(stdout 输出 NDJSON)、
-`--approval-timeout-input`(requestUserInput 超时,默认 300s)、`--verbose`、`--deltas`、`--stream-output`。
+Each watcher process owns its own embedded `codex app-server` child. Threads are
+persisted by Codex, so another process can resume them. Codex enforces a single writer
+per thread, which is why control commands either go through the live watcher (mailbox)
+or require it to be stopped first.
 
-## 续跑与退出码
+## Requirements
 
-- 续跑策略:`run --thread` 默认从 `runs/<id>/meta.json` 的 `effective_*` **恢复**线程上次生效的
-  sandbox / approval / reviewer;显式传 `--sandbox`/`--approval`/`--reviewer` 会覆盖并打印 `WARN ...`。
-  若 meta 缺失会打印 WARN——此时 codex 会把 resume 默认成 read-only。
-- `--network` 状态也会随 meta 恢复(networkAccess=true 时自动加 turn 级 `sandboxPolicy`);
-  显式 `--network` 优先。
-- 退出码:`0` 正常;`2` 用法错误;`3` RPC 错误;`4` 连接中断;`5` turn failed;`6` turn interrupted。
-  `--watch` 模式以最后一个 turn 的状态为准。
-- `wait` 退出码:`0` 条件满足;`1` 超时;`4` watcher 消失。
+- Python **3.9+** (stdlib only — no pip dependencies)
+- Codex CLI on `PATH` (tested with **0.177.3** on macOS and **0.179.0** on Windows 11)
+- A model provider configured in `~/.codex/config.toml` (OpenAI, or any compatible
+  local gateway; the driver only talks to the local app-server)
+- macOS or Windows (Linux should work for the driver itself but is untested with Codex)
 
-## 指定模型与推理强度
+## Quick start
 
-- `--model <slug>`:指定模型(默认为 config.toml 中的 `hack/deepseek-v4-1-flash-261017`)。
-- `--effort <level>`:指定推理强度;不传时沿用 config(CLI 与 app-server 实测默认 `max`)。
-- 只能用 magpie 模型目录为该模型声明的档位:v4.1-flash 为 **low / high / max / ultra**,
-  **没有 medium**(想要"中间档"用 high);`codex debug models` 可查任意模型的档位。
-- 续跑同样可指定:`run --thread <id> --model ... --effort ...`(对下一轮生效)。
-- mailbox 的 `send`/`steer` **不会**改强度;要换强度须停掉 watcher 后重新 `run --thread`。
+```bash
+git clone https://github.com/EAnge1o/codex-bridge.git
+cd codex-bridge
 
-用户对 Claude 的固定说法(可直接复制):
+# start a task in a project directory; keep the watcher alive between turns
+python3 codex-drive.py run \
+  --cwd /path/to/project \
+  --prompt "Add unit tests for utils.py and run them." \
+  --name bridge/add-tests \
+  --watch
 
-    用 codex-bridge 操控 codex 做这个任务:<任务>。
-    工作目录:<路径>。
-    这次用模型 <slug>,推理强度用 <low|high|max|ultra>。
-    全程实时审查,按 README 的信任协议来。
+# in another terminal, follow the readable event stream
+tail -f runs/<thread-id>/feed.log
+```
 
-## 网络沙箱(--network)
+On Windows use `python` instead of `python3`. If Codex is installed through npm and the
+`codex` shim is not resolved, point `CODEX_BIN` at `codex.cmd` or `codex.exe`.
 
-- 默认线程沙箱 `networkAccess=False`:codex 执行的 shell 命令**无法联网**(含 127.0.0.1),
-  所以下载数据集、pip 安装、调用本地网关(127.0.0.1:3425)会失败或触发审批请求。
-- 模型调用本身不受影响(发生在沙箱外,codex 与 magpie 的通信照常)。
-- 需要联网的任务:启动时加 `--network`。驱动会复制该线程当前的 sandbox 策略,
-  仅把 `networkAccess` 翻成 true,作为 turn 级 `sandboxPolicy` 传给 `turn/start`——
-  **只对本任务生效**,不改 config.toml,不影响 TUI/桌面端或其他线程。
-- 开启后普通联网命令不再逐一审批;越界写入等其余沙箱规则仍然有效。
-- **操作约定**:检索、下载论文/数据集、调本地网关、跑实验这类需要联网的任务,
-  由 Claude 在启动时自动加 `--network`,用户无需指定;纯写作/本地任务保持断网。
-- 注:实测 app-server 线程**没有原生 `web_search` 工具**(模型回复 `NO-SEARCH-TOOL`,
-  magpie 目录的 `supports_search_tool=true` 未真正接通)。codex 的检索需通过 shell 命令
-  (curl 等)+ `--network`;或由 Claude 用自己的 WebSearch 检索后把结果存成本地文件交给 codex。
+Example feed:
 
-## mailbox 指令(每行一个 JSON)
+```
+THREAD created id=019... name=bridge/add-tests
+TURN started id=019...
+CMD start cmd=/bin/zsh -lc "pytest -q" cwd=/path/to/project
+CMD end status=completed exit=0 dur=4210ms
+FILE end status=completed paths=tests/test_utils.py
+AGENT: All 12 tests pass.
+TURN completed status=completed
+```
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `run --cwd DIR --prompt ...` | Start a new thread and one turn. |
+| `run --thread ID --prompt ...` | Resume a thread and run a new turn. |
+| `run ... --watch` | Keep the watcher alive after the turn for mailbox commands. |
+| `steer ID "text"` | Inject input into the active turn. |
+| `interrupt ID` | Cancel the active turn. |
+| `compact ID` | Trigger context compaction. |
+| `send ID "text"` | Start a new turn on an idle thread. |
+| `status ID` | Thread state, last turn, pending approvals, watcher liveness. |
+| `approvals ID [--json]` | List pending approval requests. |
+| `approve ID KEY accept\|decline [--reason ...]` | Answer an approval request. |
+| `wait ID --until turn_done\|approval\|idle [--timeout 600]` | Block until a condition (for agents/CI). |
+| `threads [--all]` | List threads (defaults to `bridge/*`). |
+| `stop ID` | Stop the watcher. |
+
+### Key flags (for `run`)
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--sandbox` | `workspace-write` (new threads) | `read-only`, `workspace-write`, `danger-full-access`. |
+| `--approval` | `on-request` | Approval policy for new threads. |
+| `--reviewer` | `user` | Route approvals to the operator. |
+| `--model` / `--effort` | from Codex config | Model slug and reasoning effort (only advertised levels). |
+| `--network` | off | Enable sandbox networking for this task only. |
+| `--approval-timeout` | `120s` | Fail-closed approval timeout (`requestUserInput`: 300s). |
+| `--approval-mode` | `ask` | `ask` (wait), `accept`, `deny` — `accept` is powerful, use with care. |
+| `--json-events` | off | Emit NDJSON on stdout for machine consumption. |
+| `--watch` | off | Stay alive after the turn. |
+
+## Approvals
+
+Approval requests appear as `APPROVAL_REQ` lines and can be answered via the CLI or a
+small mailbox file:
+
+```bash
+python3 codex-drive.py approvals <thread-id>
+python3 codex-drive.py approve <thread-id> <key> accept --reason "safe to write tests"
+python3 codex-drive.py wait <thread-id> --until turn_done
+```
+
+Mailbox operations (one JSON object per line, consumed by the watcher):
 
 ```json
-{"op":"approve","id":"<APPROVAL_REQ 里的 key>","decision":"accept|acceptForSession|decline|cancel","reason":"可选"}
-{"op":"approve","id":"...","decision":"accept","answers":{"<questionId>":"..."}}
-{"op":"steer","text":"..."}
-{"op":"interrupt"}
-{"op":"compact"}
-{"op":"send","text":"..."}
-{"op":"status"}
-{"op":"stop"}
+{"op":"approve","id":"<key>","decision":"accept|acceptForSession|decline|cancel","reason":"optional"}
+{"op":"steer","text":"..."}   {"op":"interrupt"}   {"op":"compact"}
+{"op":"send","text":"..."}    {"op":"status"}      {"op":"stop"}
 ```
 
-## feed.log 事件速查
+Timeouts fail closed: unresolved approvals are declined after the timeout. `acceptForSession`
+grants a session-wide approval and is logged with a warning.
 
-时间戳为 ISO 格式(含日期,跨天可对齐)。`--json-events` 时 stdout 输出 NDJSON。
+## Events
 
-| 行 | 含义 |
+`feed.log` uses ISO timestamps and is duplicated to stdout (`--json-events` switches stdout
+to NDJSON). High-signal lines:
+
+| Line | Meaning |
 |---|---|
-| `THREAD created/resumed/status=` | 线程生命周期 |
-| `TURN started/completed status=` | turn 生命周期(completed/failed/interrupted) |
-| `CMD start cmd=... cwd=...` / `CMD end status= exit= dur=` | 命令执行(失败时附输出 tail) |
-| `FILE start/end paths=` + `FILE changes`(verbose) | 文件改动 |
-| `DIFF updated ... (saved turn-<id>.diff)` | 本轮累计 diff 已保存 |
-| `AGENT: ...` | codex 最终/中间消息全文 |
-| `REASONING ...` | 推理摘要(截断 600 字符) |
-| `PLAN ...` | 计划更新 |
-| `APPROVAL_REQ key=... method=...` | 待审批请求(见下) |
-| `APPROVAL_PENDING ... age= deadline_in=` | 审批超过 60s 的提醒 |
-| `APPROVAL_SENT key=... decision=...` / `APPROVAL_TIMEOUT` | 审批结果(可带 reason) |
-| `USAGE last in=... cached=... out=... total=...` | 每轮 token 用量(按 turn 去重) |
-| `SERVER STDERR ...` | 连接断开时 app-server stderr 尾部 |
-| `COMPACT requested` / `CONTEXT compacted` / `COMPACTED` | 压缩 |
-| `STEER accepted turn=` / `INTERRUPT requested` | 插话/中断 |
-| `ERROR willRetry=` / `WARN` | 错误与警告 |
-| `CONNECTION closed` | app-server 子进程退出(用 `run --thread` 恢复) |
+| `THREAD created/resumed/status=` | Thread lifecycle and resolved state. |
+| `TURN started/completed status=` | Turn lifecycle (`completed` / `failed` / `interrupted`). |
+| `CMD start/end cmd=... exit=...` | Command execution; failures include an output tail. |
+| `FILE start/end paths=` | File changes. |
+| `DIFF updated (saved turn-<id>.diff)` | Per-turn unified diff. |
+| `AGENT: ...` / `REASONING ...` / `PLAN ...` | Model messages, summaries, plans. |
+| `APPROVAL_REQ / APPROVAL_PENDING / APPROVAL_SENT` | Approval lifecycle (with reason). |
+| `USAGE last in=... cached=... out=... total=...` | Token usage per turn. |
+| `ERROR` / `WARN` / `SERVER STDERR` / `CONNECTION closed` | Diagnostics. |
 
-## 操作员信任协议(Claude 执行)
+Raw messages (inbound and outbound) are appended to `events.jsonl` for audit.
 
-1. 任务简报:目标 / 约束 / 验收标准;选 `--cwd` 与 sandbox;产物目录遵循
-   `~/.codex/AGENTS.md`(`/Users/mac/codex projects/<任务名>/{work,outputs}/`)。
-2. 后台启动 watcher,盯高信号事件:命令执行、文件改动、审批请求、错误、turn 完成;
-   需要细节时读 `events.jsonl`。
-3. 审查每一步:命令是否偏离任务、diff 是否合理;跑偏 `steer`,危险/严重偏离 `interrupt`。
-4. 上下文变长 `compact`;Claude 自己也按需压缩自己的上下文。
-5. **不信任 codex 自述**:每轮结束独立跑 `git diff`、测试、读产物验证;不通过 `send` 下一轮。
-6. 敏感操作(删除关键文件、git push、装包、越界写入、网络提权)转问用户;
-   用户不在场默认拒绝。`danger-full-access` 仅在用户明确要求时使用。
-7. 收尾汇报:做了什么 / 亲自验证了什么 / 哪些没验证;保留 `runs/` 审计日志。
+## Exit codes
 
-## 回退:无 daemon 的无头模式
+| Code | Meaning |
+|---|---|
+| `0` | Success (last turn completed). |
+| `2` | Usage error. |
+| `3` | RPC error (including ctl commands). |
+| `4` | Connection closed. |
+| `5` | Turn failed. |
+| `6` | Turn interrupted. |
+| `wait` | `0` condition met, `1` timeout, `4` watcher disappeared. |
 
-```bash
-codex exec --json --sandbox workspace-write -C DIR "任务"          # JSONL 事件流
-codex exec resume <session-id> "纠正/继续"                          # 续跑(不能中途插话)
-codex exec review                                                  # 代码审查
-```
+## Safety model
 
-事件:`thread.started` / `turn.started` / `item.started|completed` / `turn.completed` /
-`turn.failed` / `error`。此模式不支持 steer/interrupt/compact/审批代理。
+- **Sandbox** defaults to `workspace-write`; commands run under Codex's sandbox.
+- **Network is off by default** (`--network` enables it per task). Model calls themselves
+  happen outside the sandbox and are unaffected.
+- **Approvals fail closed** unless explicitly auto-approved.
+- **Resume restores policy** from `runs/<id>/meta.json`; explicit flags win. Codex itself
+  defaults `thread/resume` to read-only when `sandbox` is omitted, so the driver sends the
+  recorded policy explicitly.
+- **One writer per thread.** Do not open the same thread from two Bridge processes or from
+  the Codex desktop app while a watcher owns it.
+- On POSIX, run directories are `0700` and files `0600`. Windows does not implement POSIX
+  permission bits.
 
-## 故障排查
+### Platform notes
 
-- **magpie 网关**:`lsof -nP -iTCP:3425 -sTCP:LISTEN`;挂了先恢复网关,codex 的每次模型调用都走它。
-- `codex login status` 显示 Not logged in 是正常的(自定义 provider 用 bearer token)。
-- `thread/resume` 的 "Full-history hydration is deprecated" 提示无害(仅 verbose 显示)。
-- app-server 子进程崩溃:feed 出现 `CONNECTION closed`,直接 `run --thread <id>` 恢复。
-- 协议参考:`runs/schema/`(`codex app-server generate-json-schema` 生成)。
+| | macOS | Windows |
+|---|---|---|
+| Tested | codex 0.177.3 | codex 0.179.0 (npm) |
+| Executable lookup | `PATH` | `shutil.which` (PATHEXT) or `CODEX_BIN` |
+| Pipes | UTF-8 | UTF-8 (console `errors=replace`) |
+| Shutdown | stdin EOF, then terminate | stdin EOF, then `taskkill /T /F` |
+| Network flag | enforced by sandbox | **not enforced** by Codex on Windows (flag is a no-op) |
 
-## 已验证(2026-12-13)
-
-- 冒烟:`run` 实时事件流 + 文件创建 + turn 完成
-- `steer`:20s 长任务中插话,同一 turn 被采纳(创建了两个文件)
-- `interrupt`:`sleep 30` 中中断,turn status=interrupted,后续文件未创建
-- `compact`:触发 compaction turn,`contextCompaction` item 完成
-- 审批:fileChange 拒绝/放行、命令提权拒绝、重复请求全部生效;拒绝后文件未创建、放行后文件创建
-- `send`/`status`/`threads`/`stop`:正常
-- 跨进程 `run --thread` 恢复并正确更新文件
-- 网络沙箱:`--network` 下沙箱内 `curl 127.0.0.1:3425` 返回 HTTP 200;不开时同一命令 EXIT=7(连本地网关也拦截)
-- 模型/强度:CLI 与 app-server 新建会话默认 `max`;显式 `--effort` 覆盖生效(一次误传 high 的案例已复盘)
-- 审计修复(2026-12-20):`run --thread` 不再静默覆盖策略;turn failed/interrupted → exit 5/6
-  (interrupt 场景实测 `WATCHER_EXIT=6`);未知 server request → `-32601`
-- P1 补全(2026-12-20):出站请求/prompt/usage 进入审计;meta 合并保留原始信息;
-  `approvals/approve/wait` CLI 与 `--json-events`;mailbox 半行安全、stderr 落盘、
-  thread-id 校验、runs 根目录与线程目录 700、文件(含 diff)600;审批 CLI 端到端实测通过(
-  `wait --until approval` → `approve accept` → `wait --until turn_done` → exit 0)
-- 审计复核第二轮(2026-12-20):`main` 兜底 RpcError(所有 ctl 命令 exit 3,不再裸 traceback);
-  `turn-*.diff` 走安全写;直连 `steer/interrupt/compact` 也记出站审计;`status` 不再输出 preview;
-  `tests/` 与 GitHub Actions 落地
-- resume 策略保持(2026-12-20):确认 codex resume 省略 sandbox 会回落 read-only
-  (macOS 0.177.3 + Windows 0.179 实测);驱动改为从 meta 的 `effective_*` 恢复
-  sandbox/approval/reviewer 与 `--network`,真实线程 `turn_context` 实测出现 5 个 write entry
-
-## Windows 部署(2026-12-20 实测)
-
-环境:Windows 11(Python 3.13.5)+ npm 全局 `@openai/codex@0.179.0` + Codex 桌面端共存,
-provider 仍是 magpie 网关(`http://127.0.0.1:3425`)。
-
-- **codex 可执行文件解析**:Windows 上 `codex` 是 npm 生成的 `codex.cmd`,裸名字不会被
-  CreateProcess(Popen)找到。驱动用 `shutil.which("codex")`(遵循 PATHEXT)解析;
-  也可用环境变量 `CODEX_BIN` 指定任意可执行文件。
-- **npm 安装修复**:若 `codex --version` 报 `Missing optional dependency @openai/codex-win32-x64`,
-  重装: `npm install -g @openai/codex@0.179.0`。
-- **管道编码**:JSON-RPC 管道固定 UTF-8(中文 Windows 默认 cp936 会破坏中文输出);
-  控制台输出用 `errors=replace`,避免 emoji 导致 print 崩溃。
-- **必须优雅关闭 app-server**:先关 stdin,最多等 10s,超时才 `taskkill /T /F`。
-  实测强杀会留下 `already has an active writer` 陈旧锁,该线程之后 `thread/resume` 永久失败;
-  优雅关闭后跨进程续跑正常(空闲和 turn 中途 stop 两种场景都验证过)。
-  若继承到这种线程:换新线程,或重启占用它的 Codex 进程,锁不会自己过期。
-- **watcher 存活检查**:不能用 `os.kill(pid, 0)`——Windows 上它会直接 TerminateProcess 杀掉 watcher;
-  改用 `OpenProcess` + `GetExitCodeProcess`。
-
-Windows 上的行为差异:
-
-- codex 的 `thread/resume` 在省略 sandbox 时会回落到 **read-only**(macOS 0.177.3 与 Windows 0.179 均实测)。
-  驱动会从 `runs/<id>/meta.json` 自动恢复上次策略;若 meta 缺失会打印 WARN,
-  此时请显式传 `--sandbox workspace-write` 续跑。
-- 沙箱的文件限制生效(工作目录外写入触发审批),但 **networkAccess 在 Windows 未强制**:
-  不开 `--network` 也能访问 127.0.0.1 和外网(实测 example.com HTTP 200),`--network` 目前是 no-op。
-- POSIX 权限位(目录 700 / 文件 600)在 Windows 不生效,对应的 2 个单测自动跳过。
-
-## 测试
+## Tests
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-测试使用进程内假连接,不启动真实 codex、不消耗模型额度;CI 见 `.github/workflows/tests.yml`。
-Windows 上会跳过 2 个 POSIX 权限测试(其余测试跨平台)。
+25 unit tests use in-process fakes: no real Codex process and no model calls. CI runs on
+every push and pull request ([workflow](.github/workflows/tests.yml)). Windows skips the
+two POSIX permission tests.
+
+## Status and limitations
+
+This is opinionated operator tooling, not an official Codex feature. Interfaces may change
+with Codex protocol updates. Known gaps:
+
+- No automatic reconnect; resume with `run --thread` after `CONNECTION closed`.
+- No `runs/` garbage collection or log rotation yet.
+- No command-level policy engine (e.g. force-review `rm -rf` / `git push`); rely on
+  approvals and the operator protocol.
+- Threads without a Codex rollout (e.g. created but never run) cannot be resumed.
+- Native `web_search` is not available through the tested provider; use shell tools with
+  `--network`, or have the operator fetch material first.
+
+## Operator trust protocol
+
+When using this project as an AI-supervised workflow, the operator should:
+
+1. Write a brief (goal, constraints, acceptance criteria) and choose the workspace/sandbox.
+2. Watch the high-signal feed; read `events.jsonl` when details matter.
+3. Steer or interrupt as soon as work drifts.
+4. Never trust the agent's self-report: re-run tests, inspect diffs, and verify artifacts.
+5. Escalate sensitive operations (deletes, pushes, installs, out-of-workspace writes) to the
+   human; deny by default when unattended.
+6. Keep the audit logs under `runs/` for later review.
+
+## Contributing
+
+Issues and pull requests are welcome. Please run the test suite before sending a PR, and
+keep changes small. Protocol changes should be checked against
+`codex app-server generate-json-schema --out runs/schema`.
+
+## License
+
+[MIT](LICENSE) © 2026 EAnge1o
