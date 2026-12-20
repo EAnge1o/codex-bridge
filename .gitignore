@@ -1,0 +1,9 @@
+# Runtime artifacts: per-thread logs contain prompts, diffs, and approvals (sensitive, large)
+runs/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# macOS
+.DS_Store

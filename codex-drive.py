@@ -1,0 +1,1037 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+codex-drive — Claude 操作员桥:通过 codex app-server daemon 实时操控 Codex。
+
+用法速览:
+  python3 codex-drive.py run --cwd DIR --prompt "..." [--name bridge/task] [--watch]
+  python3 codex-drive.py run --thread ID --prompt "..."            # 续跑已有会话
+  python3 codex-drive.py steer THREAD "text"                       # 运行中插话
+  python3 codex-drive.py interrupt THREAD                          # 中断当前 turn
+  python3 codex-drive.py compact THREAD                            # 手动压缩上下文
+  python3 codex-drive.py status THREAD
+  python3 codex-drive.py threads [--all]
+  python3 codex-drive.py stop THREAD
+
+协议:codex app-server (0.177.x) JSON-RPC v2,嵌入式 `codex app-server --listen stdio://`。
+
+事件流:
+  - 所有原始消息追加到 runs/<thread>/events.jsonl
+  - 可读事件行:stdout 与 runs/<thread>/feed.log
+  - 审批请求:stdout 打印 APPROVAL_REQ;通过 mailbox 回复
+    runs/<thread>/mailbox.jsonl,每行一个 JSON:
+      {"op":"approve","id":"<dump的approval key>","decision":"accept|decline|cancel|acceptForSession"}
+      {"op":"steer","text":"..."}  {"op":"interrupt"}  {"op":"compact"}
+      {"op":"send","text":"..."}   {"op":"stop"}
+"""
+
+import argparse
+import json
+import os
+import queue
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+
+BRIDGE_DIR = Path(__file__).resolve().parent
+RUNS_DIR = BRIDGE_DIR / "runs"
+DEFAULT_SOCK = Path.home() / ".codex" / "app-server-control" / "app-server-control.sock"
+CLIENT_NAME = "codex-bridge"
+CLIENT_VERSION = "0.1.0"
+
+EXIT_OK, EXIT_USAGE, EXIT_RPC, EXIT_EOF = 0, 2, 3, 4
+
+
+def now_hms():
+    return time.strftime("%H:%M:%S")
+
+
+def eprint(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def ensure_daemon():
+    """确保 app-server daemon 在运行;返回 socket 路径。"""
+    try:
+        p = subprocess.run(["codex", "app-server", "daemon", "version"],
+                           capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        raise SystemExit("codex CLI 未找到,请确认 PATH")
+    if p.returncode == 0:
+        return DEFAULT_SOCK
+    eprint("[drive] daemon 未运行,启动中 ...")
+    p = subprocess.run(["codex", "app-server", "daemon", "start"],
+                       capture_output=True, text=True, timeout=120)
+    if p.returncode != 0:
+        eprint(p.stdout)
+        eprint(p.stderr)
+        raise SystemExit("daemon 启动失败")
+    return DEFAULT_SOCK
+
+
+class RpcError(RuntimeError):
+    def __init__(self, err):
+        super().__init__(str(err))
+        self.err = err
+
+
+class Conn:
+    """与 app-server 的 JSON-RPC 连接。
+
+    默认使用嵌入式 `codex app-server --listen stdio://`(实测 proxy 不转发 JSONL)。
+    线程持久化在 CODEX_HOME,跨进程可用 thread/resume 续跑。
+    """
+
+    def __init__(self, use_daemon=False):
+        if use_daemon:
+            sock = ensure_daemon()
+            cmd = ["codex", "app-server", "proxy"]
+            if sock:
+                cmd += ["--sock", str(sock)]
+        else:
+            cmd = ["codex", "app-server", "--listen", "stdio://"]
+        self.proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, bufsize=1,
+        )
+        self._next_id = 1
+        self._waiters = {}          # id -> queue.Queue
+        self._lock = threading.Lock()
+        self.notifications = queue.Queue()
+        self.server_requests = queue.Queue()
+        self.stderr_lines = queue.Queue()
+        threading.Thread(target=self._read_stdout, daemon=True).start()
+        threading.Thread(target=self._read_stderr, daemon=True).start()
+
+    def _read_stdout(self):
+        try:
+            for raw in self.proc.stdout:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    self.notifications.put({"method": "__bad_json__", "params": {"raw": raw}})
+                    continue
+                if "method" in msg:
+                    if "id" in msg:
+                        self.server_requests.put(msg)
+                    else:
+                        self.notifications.put(msg)
+                else:
+                    rid = msg.get("id")
+                    with self._lock:
+                        q = self._waiters.pop(rid, None)
+                    if q is not None:
+                        q.put(msg)
+                    else:
+                        self.notifications.put({"method": "__orphan__", "params": msg})
+        finally:
+            self.notifications.put({"method": "__eof__", "params": {}})
+
+    def _read_stderr(self):
+        try:
+            for line in self.proc.stderr:
+                self.stderr_lines.put(line.rstrip())
+        except Exception:
+            pass
+
+    def _send(self, obj):
+        data = json.dumps(obj, ensure_ascii=False)
+        with self._lock:
+            self.proc.stdin.write(data + "\n")
+            self.proc.stdin.flush()
+
+    def request(self, method, params=None, timeout=60):
+        with self._lock:
+            rid = self._next_id
+            self._next_id += 1
+            q = queue.Queue()
+            self._waiters[rid] = q
+        self._send({"id": rid, "method": method, "params": params or {}})
+        try:
+            msg = q.get(timeout=timeout)
+        except queue.Empty:
+            with self._lock:
+                self._waiters.pop(rid, None)
+            raise RpcError("%s: timeout after %ss" % (method, timeout))
+        if "error" in msg:
+            raise RpcError("%s: %s" % (method, json.dumps(msg["error"], ensure_ascii=False)))
+        return msg.get("result")
+
+    def notify_server_request(self, rpc_id, payload):
+        """回应服务端请求(审批等)。"""
+        self._send({"id": rpc_id, "result": payload})
+
+    def fail_server_request(self, rpc_id, code=-32601, message="unsupported by bridge"):
+        self._send({"id": rpc_id, "error": {"code": code, "message": message}})
+
+    def initialize(self):
+        res = self.request("initialize", {
+            "clientInfo": {"name": CLIENT_NAME, "title": "Claude operator bridge",
+                           "version": CLIENT_VERSION},
+            "capabilities": None,
+        }, timeout=60)
+        self._send({"method": "initialized"})
+        return res
+
+    def close(self):
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+
+
+class Feed:
+    """可读事件行:stdout + feed.log。"""
+
+    def __init__(self, thread_dir=None):
+        self.thread_dir = thread_dir
+        self.log_path = (thread_dir / "feed.log") if thread_dir else None
+
+    def set_thread_dir(self, thread_dir):
+        self.thread_dir = thread_dir
+        self.log_path = thread_dir / "feed.log"
+
+    def line(self, text):
+        stamped = "[%s] %s" % (now_hms(), text)
+        print(stamped, flush=True)
+        if self.log_path:
+            try:
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(stamped + "\n")
+            except OSError:
+                pass
+
+
+def _short(s, n=400):
+    if s is None:
+        return ""
+    s = str(s).replace("\n", "\\n")
+    return s if len(s) <= n else s[:n] + "...(%d chars)" % len(str(s))
+
+
+def _thread_status_type(status):
+    if isinstance(status, dict):
+        return status.get("type", "?")
+    return str(status)
+
+
+def _append_jsonl(path, obj):
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+class RunSession:
+    """一次 run:负责事件流、审批、mailbox。"""
+
+    def __init__(self, conn, args):
+        self.conn = conn
+        self.args = args
+        self.thread_id = None
+        self.thread_dir = None
+        self.feed = Feed()
+        self.current_turn_id = None
+        self.turn_active = False
+        self.turn_done = False
+        self.last_turn = None
+        self.pending = {}       # key -> dict(rpc_id, method, params, deadline, printed)
+        self.mailbox_path = None
+        self.mailbox_pos = 0
+        self.stopping = False
+        self.exit_code = EXIT_OK
+        self.auto_mode = getattr(args, "approval_mode", "ask")
+
+    # ---------- 路径与元数据 ----------
+
+    def bind_thread(self, thread_id, extra_meta=None):
+        self.thread_id = thread_id
+        self.thread_dir = RUNS_DIR / thread_id
+        self.thread_dir.mkdir(parents=True, exist_ok=True)
+        self.feed.set_thread_dir(self.thread_dir)
+        self.mailbox_path = self.thread_dir / "mailbox.jsonl"
+        self.mailbox_path.touch(exist_ok=True)
+        self.mailbox_pos = self.mailbox_path.stat().st_size
+        (self.thread_dir / "watcher.pid").write_text(str(os.getpid()), encoding="utf-8")
+        meta = {
+            "thread_id": thread_id,
+            "cwd": getattr(self.args, "cwd", None),
+            "sandbox": getattr(self.args, "sandbox", None),
+            "approval_policy": getattr(self.args, "approval", None),
+            "approvals_reviewer": getattr(self.args, "reviewer", None),
+            "model": getattr(self.args, "model", None),
+            "effort": getattr(self.args, "effort", None),
+            "network": bool(getattr(self.args, "network", False)),
+            "name": getattr(self.args, "name", None),
+            "started_at": time.time(),
+            "pid": os.getpid(),
+        }
+        if extra_meta:
+            meta.update(extra_meta)
+        (self.thread_dir / "meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    def write_raw(self, method, params, direction="in"):
+        if self.thread_dir:
+            _append_jsonl(self.thread_dir / "events.jsonl",
+                          {"ts": time.time(), "dir": direction, "method": method, "params": params})
+
+    # ---------- 事件格式化 ----------
+
+    def handle_notification(self, method, params):
+        self.write_raw(method, params)
+        if method == "__eof__":
+            self.feed.line("CONNECTION closed (daemon/proxy EOF)")
+            self.exit_code = EXIT_EOF
+            self.stopping = True
+            return
+        if method in ("__bad_json__", "__orphan__"):
+            if self.args.verbose:
+                self.feed.line("DEBUG %s %s" % (method, _short(json.dumps(params), 300)))
+            return
+
+        if method == "thread/started":
+            th = params.get("thread", {})
+            self.feed.line("THREAD id=%s name=%s cwd=%s model=%s status=%s" % (
+                th.get("id"), th.get("name"), th.get("cwd"),
+                th.get("model"), _thread_status_type(th.get("status"))))
+        elif method == "thread/status/changed":
+            self.feed.line("THREAD status=%s" % _thread_status_type(params.get("status")))
+        elif method == "thread/compacted":
+            self.feed.line("COMPACTED thread=%s turn=%s" % (
+                params.get("threadId"), params.get("turnId")))
+        elif method == "turn/started":
+            turn = params.get("turn", {})
+            self.current_turn_id = turn.get("id")
+            self.turn_active = True
+            self.turn_done = False
+            self.feed.line("TURN started id=%s" % turn.get("id"))
+        elif method == "turn/completed":
+            turn = params.get("turn", {})
+            self.current_turn_id = turn.get("id")
+            self.turn_active = False
+            self.turn_done = True
+            self.last_turn = turn
+            err = turn.get("error")
+            err_s = ""
+            if err:
+                if isinstance(err, dict):
+                    err_s = " error=%s" % _short(err.get("message") or json.dumps(err, ensure_ascii=False), 300)
+                else:
+                    err_s = " error=%s" % _short(err, 300)
+            self.feed.line("TURN completed id=%s status=%s%s" % (
+                turn.get("id"), turn.get("status"), err_s))
+        elif method == "turn/diff/updated":
+            diff = params.get("diff") or ""
+            if self.thread_dir:
+                p = self.thread_dir / ("turn-%s.diff" % params.get("turnId", "unknown"))
+                try:
+                    p.write_text(diff, encoding="utf-8")
+                except OSError:
+                    pass
+            self.feed.line("DIFF updated %d chars (saved turn-%s.diff)" % (
+                len(diff), params.get("turnId", "?")))
+        elif method == "turn/plan/updated":
+            steps = []
+            for s in params.get("plan") or []:
+                if isinstance(s, dict):
+                    steps.append(s.get("step") or s.get("title") or json.dumps(s, ensure_ascii=False)[:60])
+                else:
+                    steps.append(str(s))
+            if steps:
+                self.feed.line("PLAN %s" % " | ".join(_short(x, 80) for x in steps))
+        elif method == "item/started":
+            item = params.get("item", {})
+            t = item.get("type")
+            if t == "commandExecution":
+                self.feed.line("CMD start cmd=%s cwd=%s" % (
+                    _short(item.get("command"), 300), item.get("cwd")))
+            elif t == "fileChange":
+                paths = self._change_paths(item.get("changes"))
+                self.feed.line("FILE start paths=%s" % paths)
+            elif t == "mcpToolCall":
+                self.feed.line("MCP start server=%s tool=%s" % (item.get("server"), item.get("tool")))
+            elif t == "webSearch":
+                self.feed.line("WEBSEARCH q=%s" % _short(item.get("query"), 200))
+            elif t == "agentMessage":
+                self.feed.line("AGENT start item=%s" % item.get("id"))
+            elif t == "plan":
+                self.feed.line("PLAN start item=%s" % item.get("id"))
+            elif t == "reasoning":
+                pass
+            elif t and t not in ("userMessage",):
+                if self.args.verbose:
+                    self.feed.line("ITEM start type=%s" % t)
+        elif method == "item/completed":
+            item = params.get("item", {})
+            t = item.get("type")
+            if t == "agentMessage":
+                self.feed.line("AGENT: %s" % (item.get("text") or ""))
+            elif t == "commandExecution":
+                out = item.get("aggregatedOutput") or ""
+                line = "CMD end status=%s exit=%s dur=%sms out=%dB" % (
+                    item.get("status"), item.get("exitCode"),
+                    item.get("durationMs"), len(out))
+                self.feed.line(line)
+                if item.get("status") in ("failed", "declined") or (item.get("exitCode") not in (None, 0)):
+                    tail = out[-800:] if len(out) > 800 else out
+                    if tail:
+                        self.feed.line("CMD output tail:\n%s" % tail)
+            elif t == "fileChange":
+                self.feed.line("FILE end status=%s paths=%s" % (
+                    item.get("status"), self._change_paths(item.get("changes"))))
+                if self.args.verbose:
+                    self.feed.line("FILE changes %s" % _short(json.dumps(item.get("changes"), ensure_ascii=False), 800))
+            elif t == "reasoning":
+                summary = item.get("summary") or []
+                if summary:
+                    self.feed.line("REASONING %s" % _short(" / ".join(str(x) for x in summary), 600))
+            elif t == "plan":
+                self.feed.line("PLAN: %s" % _short(item.get("text"), 800))
+            elif t == "webSearch":
+                res = item.get("results")
+                n = len(res) if isinstance(res, list) else "?"
+                self.feed.line("WEBSEARCH done q=%s results=%s" % (_short(item.get("query"), 200), n))
+            elif t == "mcpToolCall":
+                status = item.get("status")
+                extra = ""
+                if status not in ("completed", None):
+                    extra = " error=%s" % _short(json.dumps(item.get("error"), ensure_ascii=False), 300)
+                self.feed.line("MCP end server=%s tool=%s status=%s%s" % (
+                    item.get("server"), item.get("tool"), status, extra))
+            elif t == "contextCompaction":
+                self.feed.line("CONTEXT compacted item=%s" % item.get("id"))
+            elif t and t not in ("userMessage",):
+                if self.args.verbose:
+                    self.feed.line("ITEM end type=%s" % t)
+        elif method == "item/agentMessage/delta":
+            if self.args.deltas:
+                sys.stdout.write(params.get("delta") or "")
+                sys.stdout.flush()
+        elif method == "item/commandExecution/outputDelta":
+            if self.args.stream_output:
+                sys.stdout.write(params.get("delta") or "")
+                sys.stdout.flush()
+        elif method == "item/reasoning/summaryTextDelta":
+            if self.args.deltas:
+                sys.stdout.write(params.get("delta") or "")
+                sys.stdout.flush()
+        elif method == "error":
+            err = params.get("error") or {}
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            self.feed.line("ERROR thread=%s turn=%s willRetry=%s %s" % (
+                params.get("threadId"), params.get("turnId"),
+                params.get("willRetry"), _short(msg or json.dumps(err, ensure_ascii=False), 500)))
+        elif method == "warning":
+            self.feed.line("WARN %s" % _short(json.dumps(params, ensure_ascii=False), 400))
+        elif method in ("configWarning", "deprecationNotice", "guardianWarning"):
+            if self.args.verbose:
+                self.feed.line("NOTE %s %s" % (method, _short(json.dumps(params, ensure_ascii=False), 300)))
+        elif method == "serverRequest/resolved":
+            self.feed.line("APPROVAL resolved id=%s" % params.get("requestId"))
+            for k in list(self.pending):
+                if self.pending[k].get("rpc_id") == params.get("requestId"):
+                    self.pending.pop(k, None)
+        elif method == "thread/tokenUsage/updated":
+            pass
+        else:
+            if self.args.verbose:
+                self.feed.line("EVENT %s %s" % (method, _short(json.dumps(params, ensure_ascii=False), 300)))
+
+    @staticmethod
+    def _change_paths(changes):
+        out = []
+        for ch in changes or []:
+            if isinstance(ch, dict):
+                out.append(ch.get("path") or ch.get("file") or ch.get("filename") or "?")
+            else:
+                out.append(str(ch))
+        return ",".join(out) if out else "-"
+
+    # ---------- 审批 ----------
+
+    def handle_server_request(self, msg):
+        method = msg.get("method")
+        params = msg.get("params") or {}
+        rpc_id = msg.get("id")
+        self.write_raw(method, params, direction="server-request")
+
+        if method == "item/tool/call":
+            # 动态工具由 host 提供,桥不支持
+            self.conn.fail_server_request(rpc_id, -32601, "dynamic tool calls unsupported by bridge")
+            self.feed.line("TOOLCALL unsupported name=%s" % params.get("tool"))
+            return
+
+        key = params.get("approvalId") or params.get("itemId") or str(rpc_id)
+        entry = {
+            "rpc_id": rpc_id, "method": method, "params": params, "key": key,
+            "deadline": time.time() + self.args.approval_timeout,
+        }
+        self.pending[key] = entry
+        if self.thread_dir:
+            _append_jsonl(self.thread_dir / "approvals.jsonl",
+                          {"ts": time.time(), "event": "request", "key": key,
+                           "method": method, "params": params})
+
+        if method == "item/commandExecution/requestApproval":
+            self.feed.line("APPROVAL_REQ key=%s method=%s cmd=%s cwd=%s kind=%s reason=%s" % (
+                key, method, _short(params.get("command"), 300), params.get("cwd"),
+                params.get("kind"), _short(params.get("reason"), 200)))
+        elif method == "item/fileChange/requestApproval":
+            self.feed.line("APPROVAL_REQ key=%s method=%s grantRoot=%s reason=%s" % (
+                key, method, params.get("grantRoot"), _short(params.get("reason"), 200)))
+        elif method == "item/permissions/requestApproval":
+            self.feed.line("APPROVAL_REQ key=%s method=%s cwd=%s perms=%s reason=%s" % (
+                key, method, params.get("cwd"),
+                _short(json.dumps(params.get("permissions"), ensure_ascii=False), 400),
+                _short(params.get("reason"), 200)))
+        elif method == "item/tool/requestUserInput":
+            qs = params.get("questions") or []
+            parts = []
+            for q in qs:
+                if isinstance(q, dict):
+                    opts = ",".join(str(o.get("label") if isinstance(o, dict) else o)
+                                    for o in (q.get("options") or []))
+                    parts.append("%s: %s [%s]" % (q.get("header"), q.get("question"), opts))
+            self.feed.line("APPROVAL_REQ key=%s method=%s questions=%s" % (
+                key, method, _short(" || ".join(parts), 600)))
+        elif method == "mcpServer/elicitation/request":
+            self.feed.line("APPROVAL_REQ key=%s method=%s server=%s" % (
+                key, method, params.get("serverName")))
+        elif method in ("applyPatchApproval", "execCommandApproval"):
+            self.feed.line("APPROVAL_REQ key=%s method=%s reason=%s" % (
+                key, method, _short(params.get("reason"), 200)))
+        else:
+            self.feed.line("APPROVAL_REQ key=%s method=%s (unknown type)" % (key, method))
+
+        if self.auto_mode == "accept":
+            self.resolve_approval(key, "accept")
+        elif self.auto_mode == "deny":
+            self.resolve_approval(key, "decline")
+
+    def resolve_approval(self, key, decision, answers=None):
+        entry = self.pending.pop(key, None)
+        if not entry:
+            self.feed.line("APPROVAL_STALE key=%s decision=%s (not pending)" % (key, decision))
+            return
+        method = entry["method"]
+        params = entry["params"]
+        rpc_id = entry["rpc_id"]
+        try:
+            if method in ("item/commandExecution/requestApproval",
+                          "item/fileChange/requestApproval",
+                          "applyPatchApproval", "execCommandApproval"):
+                if decision not in ("accept", "acceptForSession", "decline", "cancel"):
+                    decision = "decline"
+                self.conn.notify_server_request(rpc_id, {"decision": decision})
+            elif method == "item/permissions/requestApproval":
+                if decision in ("accept", "acceptForSession"):
+                    payload = {"permissions": params.get("permissions") or {}}
+                else:
+                    payload = {"permissions": {}}
+                self.conn.notify_server_request(rpc_id, payload)
+            elif method == "item/tool/requestUserInput":
+                if decision in ("accept", "acceptForSession") and isinstance(answers, dict):
+                    self.conn.notify_server_request(rpc_id, {"answers": answers})
+                else:
+                    self.conn.notify_server_request(rpc_id, {"answers": {}})
+            elif method == "mcpServer/elicitation/request":
+                action = "accept" if decision in ("accept", "acceptForSession") else (
+                    "cancel" if decision == "cancel" else "decline")
+                payload = {"action": action}
+                if action == "accept" and isinstance(answers, dict):
+                    payload["content"] = answers
+                self.conn.notify_server_request(rpc_id, payload)
+            else:
+                self.conn.notify_server_request(rpc_id, {"decision": "decline"})
+        except Exception as e:  # noqa: BLE001
+            eprint("[drive] 审批回复失败:", e)
+        self.feed.line("APPROVAL_SENT key=%s decision=%s method=%s" % (key, decision, method))
+        if self.thread_dir:
+            _append_jsonl(self.thread_dir / "approvals.jsonl",
+                          {"ts": time.time(), "event": "decision", "key": key,
+                           "method": method, "decision": decision, "answers": answers})
+
+    def expire_approvals(self):
+        now = time.time()
+        for key, entry in list(self.pending.items()):
+            if now >= entry["deadline"]:
+                self.feed.line("APPROVAL_TIMEOUT key=%s method=%s -> decline" % (key, entry["method"]))
+                self.resolve_approval(key, "decline")
+
+    # ---------- mailbox ----------
+
+    def poll_mailbox(self):
+        if not self.mailbox_path or not self.mailbox_path.exists():
+            return
+        try:
+            size = self.mailbox_path.stat().st_size
+            if size < self.mailbox_pos:
+                self.mailbox_pos = 0
+            if size == self.mailbox_pos:
+                return
+            with open(self.mailbox_path, "r", encoding="utf-8") as f:
+                f.seek(self.mailbox_pos)
+                chunk = f.read()
+                self.mailbox_pos = f.tell()
+        except OSError:
+            return
+        for line in chunk.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                op = json.loads(line)
+            except Exception:
+                self.feed.line("MAILBOX bad json: %s" % _short(line, 200))
+                continue
+            try:
+                self.handle_mailbox_op(op)
+            except RpcError as e:
+                self.feed.line("MAILBOX op=%s failed: %s" % (op.get("op"), e))
+
+    def handle_mailbox_op(self, op):
+        kind = op.get("op")
+        if kind == "approve":
+            self.resolve_approval(op.get("id"), op.get("decision", "decline"),
+                                  answers=op.get("answers"))
+        elif kind == "steer":
+            if not self.turn_active or not self.current_turn_id:
+                self.feed.line("MAILBOX steer rejected: no active turn (use send)")
+                return
+            res = self.conn.request("turn/steer", {
+                "threadId": self.thread_id,
+                "expectedTurnId": self.current_turn_id,
+                "input": [{"type": "text", "text": op.get("text", "")}],
+            })
+            self.feed.line("STEER accepted turn=%s" % (res or {}).get("turnId"))
+        elif kind == "interrupt":
+            if not self.current_turn_id:
+                self.feed.line("MAILBOX interrupt ignored: no turn")
+                return
+            self.conn.request("turn/interrupt", {
+                "threadId": self.thread_id, "turnId": self.current_turn_id})
+            self.feed.line("INTERRUPT requested turn=%s" % self.current_turn_id)
+        elif kind == "compact":
+            self.conn.request("thread/compact/start", {"threadId": self.thread_id})
+            self.feed.line("COMPACT requested")
+        elif kind == "send":
+            if self.turn_active:
+                self.feed.line("MAILBOX send rejected: turn active (use steer)")
+                return
+            res = self.conn.request("turn/start", {
+                "threadId": self.thread_id,
+                "input": [{"type": "text", "text": op.get("text", "")}],
+            })
+            turn = (res or {}).get("turn") or {}
+            self.current_turn_id = turn.get("id")
+            self.turn_active = True
+            self.turn_done = False
+            self.feed.line("SEND started turn=%s" % self.current_turn_id)
+        elif kind == "status":
+            self.feed.line("STATUS thread=%s turn=%s active=%s pending_approvals=%s" % (
+                self.thread_id, self.current_turn_id, self.turn_active, list(self.pending)))
+        elif kind == "stop":
+            self.feed.line("STOP requested")
+            self.stopping = True
+        else:
+            self.feed.line("MAILBOX unknown op: %s" % _short(json.dumps(op, ensure_ascii=False), 200))
+
+    # ---------- 主循环 ----------
+
+    def loop(self):
+        done_since = None
+        while not self.stopping:
+            drained = 0
+            while drained < 200:
+                msg = None
+                try:
+                    msg = self.conn.notifications.get_nowait()
+                except queue.Empty:
+                    break
+                self.handle_notification(msg.get("method"), msg.get("params") or {})
+                drained += 1
+            while drained < 400:
+                try:
+                    req = self.conn.server_requests.get_nowait()
+                except queue.Empty:
+                    break
+                self.handle_server_request(req)
+                drained += 1
+            self.poll_mailbox()
+            self.expire_approvals()
+            if not drained:
+                time.sleep(0.05)
+            if not self.args.watch:
+                # 没有 --watch:turn 结束后留 0.5s 排空剩余消息再退出
+                if not self.turn_active and self.turn_done:
+                    if done_since is None:
+                        done_since = time.time()
+                    elif time.time() - done_since > 0.5:
+                        break
+                else:
+                    done_since = None
+
+    def cleanup(self):
+        for key in list(self.pending):
+            try:
+                self.resolve_approval(key, "decline")
+            except Exception:
+                pass
+        if self.thread_dir:
+            try:
+                (self.thread_dir / "watcher.pid").unlink()
+            except OSError:
+                pass
+
+
+def network_sandbox_policy(base):
+    """复制线程现有 sandbox 策略,仅把 networkAccess 翻成 true。"""
+    if isinstance(base, dict) and base.get("type") in ("workspaceWrite", "readOnly"):
+        p = dict(base)
+        p["networkAccess"] = True
+        return p
+    return {"type": "workspaceWrite", "networkAccess": True}
+
+
+def build_thread_params(args, for_resume=False):
+    params = {}
+    if args.cwd:
+        params["cwd"] = str(Path(args.cwd).expanduser().resolve())
+    params["approvalPolicy"] = args.approval
+    params["approvalsReviewer"] = args.reviewer
+    if args.sandbox:
+        params["sandbox"] = args.sandbox
+    if args.model:
+        params["model"] = args.model
+    return params
+
+
+def cmd_run(args):
+    prompt = args.prompt
+    if args.prompt_file:
+        prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+    if not prompt:
+        raise SystemExit("需要 --prompt 或 --prompt-file")
+
+    if not args.thread:
+        if not args.cwd:
+            raise SystemExit("新会话需要 --cwd")
+        cwd = Path(args.cwd).expanduser()
+        if not cwd.is_dir():
+            raise SystemExit("cwd 不存在: %s" % cwd)
+
+    conn = Conn()
+    session = RunSession(conn, args)
+
+    def on_signal(signum, frame):  # noqa: ARG001
+        session.stopping = True
+
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+
+    try:
+        session.feed.line("INIT %s v%s" % (CLIENT_NAME, CLIENT_VERSION))
+        conn.initialize()
+
+        if args.thread:
+            params = build_thread_params(args, for_resume=True)
+            params["threadId"] = args.thread
+            res = conn.request("thread/resume", params, timeout=120)
+            thread = (res or {}).get("thread") or {}
+            thread_id = thread.get("id") or args.thread
+            session.bind_thread(thread_id, {"resumed": True})
+            session.feed.line("THREAD resumed id=%s name=%s effort=%s status=%s" % (
+                thread_id, thread.get("name"),
+                res.get("reasoningEffort") or thread.get("reasoningEffort"),
+                _thread_status_type(thread.get("status"))))
+            # 如果线程里已有进行中的 turn,继续订阅它
+            for t in reversed(thread.get("turns") or []):
+                if t.get("status") == "inProgress":
+                    session.current_turn_id = t.get("id")
+                    session.turn_active = True
+                    break
+        else:
+            res = conn.request("thread/start", build_thread_params(args), timeout=120)
+            thread = (res or {}).get("thread") or {}
+            thread_id = thread.get("id")
+            if not thread_id:
+                raise RpcError("thread/start 未返回 thread.id")
+            session.bind_thread(thread_id)
+            name = args.name or ("bridge/%s" % Path(args.cwd).expanduser().name)
+            conn.request("thread/name/set", {"threadId": thread_id, "name": name})
+            session.feed.line("THREAD created id=%s name=%s model=%s provider=%s effort=%s sandbox=%s" % (
+                thread_id, name, res.get("model"), res.get("modelProvider"),
+                res.get("reasoningEffort"), res.get("sandbox")))
+
+        if session.turn_active:
+            raise SystemExit("线程已有进行中的 turn;请用 steer 插话,或等它结束后再 send")
+
+        turn_params = {
+            "threadId": thread_id,
+            "input": [{"type": "text", "text": prompt}],
+        }
+        if args.effort:
+            turn_params["effort"] = args.effort
+        if args.network:
+            turn_params["sandboxPolicy"] = network_sandbox_policy((res or {}).get("sandbox"))
+            session.feed.line("NETWORK enabled sandboxPolicy=%s" %
+                              json.dumps(turn_params["sandboxPolicy"], ensure_ascii=False))
+        res = conn.request("turn/start", turn_params, timeout=120)
+        turn = (res or {}).get("turn") or {}
+        session.current_turn_id = turn.get("id")
+        session.turn_active = True
+        session.turn_done = False
+        session.feed.line("TURN start requested id=%s effort=%s" % (
+            session.current_turn_id, args.effort or "(thread default)"))
+
+        session.loop()
+    finally:
+        session.cleanup()
+        conn.close()
+    return session.exit_code
+
+
+# ---------------- ctl:一次性连接执行控制命令 ----------------
+
+def watcher_alive(thread_id):
+    pid_file = RUNS_DIR / thread_id / "watcher.pid"
+    try:
+        pid = int(pid_file.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def queue_mailbox(thread_id, op):
+    d = RUNS_DIR / thread_id
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "mailbox.jsonl", "a", encoding="utf-8") as f:
+        f.write(json.dumps(op, ensure_ascii=False) + "\n")
+
+
+def ctl_connect():
+    conn = Conn()
+    conn.initialize()
+    return conn
+
+
+def guard_thread(conn, thread_id, force):
+    res = conn.request("thread/read", {"threadId": thread_id})
+    th = (res or {}).get("thread") or {}
+    name = th.get("name") or ""
+    if not force and not name.startswith("bridge/"):
+        raise SystemExit("拒绝操作非本桥线程 %s (name=%r);如确需操作请加 --force" % (thread_id, name))
+    return th
+
+
+def active_turn_id(conn, thread_id):
+    res = conn.request("thread/read", {"threadId": thread_id, "includeTurns": True}, timeout=120)
+    th = (res or {}).get("thread") or {}
+    for t in reversed(th.get("turns") or []):
+        if t.get("status") == "inProgress":
+            return t.get("id")
+    return None
+
+
+def cmd_steer(args):
+    pid = watcher_alive(args.thread)
+    if pid and not args.direct:
+        guard_thread(ctl_connect(), args.thread, args.force)
+        queue_mailbox(args.thread, {"op": "steer", "text": args.text})
+        print("queued steer -> watcher pid=%s" % pid)
+        return EXIT_OK
+    conn = ctl_connect()
+    try:
+        guard_thread(conn, args.thread, args.force)
+        tid = active_turn_id(conn, args.thread)
+        if not tid:
+            raise SystemExit("该线程当前没有进行中的 turn(用 run --thread 发送新消息)")
+        res = conn.request("turn/steer", {
+            "threadId": args.thread, "expectedTurnId": tid,
+            "input": [{"type": "text", "text": args.text}]})
+        print("steer accepted turn=%s" % (res or {}).get("turnId"))
+    finally:
+        conn.close()
+    return EXIT_OK
+
+
+def cmd_interrupt(args):
+    pid = watcher_alive(args.thread)
+    if pid and not args.direct:
+        guard_thread(ctl_connect(), args.thread, args.force)
+        queue_mailbox(args.thread, {"op": "interrupt"})
+        print("queued interrupt -> watcher pid=%s" % pid)
+        return EXIT_OK
+    conn = ctl_connect()
+    try:
+        guard_thread(conn, args.thread, args.force)
+        tid = active_turn_id(conn, args.thread)
+        if not tid:
+            print("no active turn")
+            return EXIT_OK
+        conn.request("turn/interrupt", {"threadId": args.thread, "turnId": tid})
+        print("interrupt requested turn=%s" % tid)
+    finally:
+        conn.close()
+    return EXIT_OK
+
+
+def cmd_compact(args):
+    pid = watcher_alive(args.thread)
+    if pid and not args.direct:
+        guard_thread(ctl_connect(), args.thread, args.force)
+        queue_mailbox(args.thread, {"op": "compact"})
+        print("queued compact -> watcher pid=%s" % pid)
+        return EXIT_OK
+    conn = ctl_connect()
+    try:
+        guard_thread(conn, args.thread, args.force)
+        conn.request("thread/compact/start", {"threadId": args.thread})
+        print("compact requested")
+    finally:
+        conn.close()
+    return EXIT_OK
+
+
+def cmd_send(args):
+    pid = watcher_alive(args.thread)
+    if not pid:
+        raise SystemExit("no live watcher; use: run --thread %s --prompt ..." % args.thread)
+    guard_thread(ctl_connect(), args.thread, args.force)
+    queue_mailbox(args.thread, {"op": "send", "text": args.text})
+    print("queued send -> watcher pid=%s" % pid)
+    return EXIT_OK
+
+
+def cmd_status(args):
+    conn = ctl_connect()
+    try:
+        res = conn.request("thread/read", {"threadId": args.thread})
+        th = (res or {}).get("thread") or {}
+        print(json.dumps({
+            "id": th.get("id"), "name": th.get("name"), "cwd": th.get("cwd"),
+            "model": th.get("model"), "modelProvider": th.get("modelProvider"),
+            "reasoningEffort": th.get("reasoningEffort"),
+            "status": th.get("status"), "preview": th.get("preview"),
+            "updatedAt": th.get("updatedAt"),
+            "watcher_alive": watcher_alive(args.thread),
+        }, ensure_ascii=False, indent=1))
+    finally:
+        conn.close()
+    return EXIT_OK
+
+
+def cmd_threads(args):
+    conn = ctl_connect()
+    try:
+        res = conn.request("thread/list", {"limit": args.limit})
+        data = (res or {}).get("data") or []
+        for th in data:
+            name = th.get("name") or ""
+            if not args.all and not name.startswith("bridge/"):
+                continue
+            print("%s  %-10s %-32s %-6s %s" % (
+                th.get("id"), _thread_status_type(th.get("status")),
+                _short(name, 32), th.get("model") or "-", th.get("cwd") or "-"))
+    finally:
+        conn.close()
+    return EXIT_OK
+
+
+def cmd_stop(args):
+    pid = watcher_alive(args.thread)
+    if not pid:
+        print("no live watcher for %s" % args.thread)
+        return EXIT_OK
+    queue_mailbox(args.thread, {"op": "stop"})
+    print("stop queued -> watcher pid=%s" % pid)
+    return EXIT_OK
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="codex-drive.py", description="Claude operator bridge for Codex app-server")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run", help="启动/续跑一个 turn 并流式输出事件")
+    r.add_argument("--thread", help="已有线程 id(续跑)")
+    r.add_argument("--cwd", help="新线程工作目录")
+    r.add_argument("--sandbox", default="workspace-write",
+                   choices=["read-only", "workspace-write", "danger-full-access"])
+    r.add_argument("--approval", default="on-request",
+                   choices=["untrusted", "on-request", "never"])
+    r.add_argument("--reviewer", default="user",
+                   choices=["user", "auto_review", "guardian_subagent"])
+    r.add_argument("--model")
+    r.add_argument("--effort")
+    r.add_argument("--network", action="store_true",
+                   help="为本 turn 及后续 turn 的沙箱开启网络(默认关闭;只影响该任务)")
+    r.add_argument("--name", help="线程名,默认 bridge/<cwd名>")
+    r.add_argument("--prompt")
+    r.add_argument("--prompt-file")
+    r.add_argument("--watch", action="store_true", help="turn 结束后保持 watcher,接受 mailbox 指令")
+    r.add_argument("--deltas", action="store_true", help="打印 agent/reasoning 增量文本")
+    r.add_argument("--stream-output", action="store_true", help="打印命令输出增量")
+    r.add_argument("--approval-timeout", type=float, default=120.0)
+    r.add_argument("--approval-mode", default="ask", choices=["ask", "accept", "deny"])
+    r.add_argument("--verbose", action="store_true")
+    r.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("steer", help="向进行中的 turn 插话")
+    s.add_argument("thread")
+    s.add_argument("text")
+    s.add_argument("--direct", action="store_true", help="绕过 watcher 直连 daemon")
+    s.add_argument("--force", action="store_true", help="允许操作非 bridge/ 线程")
+    s.set_defaults(func=cmd_steer)
+
+    i = sub.add_parser("interrupt", help="中断当前 turn")
+    i.add_argument("thread")
+    i.add_argument("--direct", action="store_true")
+    i.add_argument("--force", action="store_true")
+    i.set_defaults(func=cmd_interrupt)
+
+    c = sub.add_parser("compact", help="手动压缩线程上下文")
+    c.add_argument("thread")
+    c.add_argument("--direct", action="store_true")
+    c.add_argument("--force", action="store_true")
+    c.set_defaults(func=cmd_compact)
+
+    sd = sub.add_parser("send", help="向空闲线程发送新消息(watcher 存活时)")
+    sd.add_argument("thread")
+    sd.add_argument("text")
+    sd.add_argument("--force", action="store_true")
+    sd.set_defaults(func=cmd_send)
+
+    st = sub.add_parser("status", help="查看线程状态")
+    st.add_argument("thread")
+    st.set_defaults(func=cmd_status)
+
+    t = sub.add_parser("threads", help="列出线程")
+    t.add_argument("--limit", type=int, default=30)
+    t.add_argument("--all", action="store_true", help="包含非 bridge/ 线程")
+    t.set_defaults(func=cmd_threads)
+
+    sp = sub.add_parser("stop", help="停止 watcher")
+    sp.add_argument("thread")
+    sp.set_defaults(func=cmd_stop)
+
+    args = ap.parse_args(argv)
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

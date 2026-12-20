@@ -1,0 +1,155 @@
+# codex-bridge — Claude 操作员操控 Codex
+
+`codex-drive.py` 通过 **codex app-server JSON-RPC 协议(v2)** 实时操控本机 Codex CLI。
+Claude 扮演"用户/操作员":看实时事件流、中途插话、中断、触发压缩、代理审批,
+每轮结果独立验证后才算数。
+
+已验证环境:codex-cli 0.177.3(macOS x86_64),model provider 为本地 magpie 网关
+(`http://127.0.0.1:3425`,provider 配置在 `~/.codex/config.toml`)。
+
+## 架构
+
+- 每个 watcher 进程 spawn 一个 `codex app-server --listen stdio://` 子进程,
+  以换行分隔的 JSON-RPC 通信。线程持久化在 `~/.codex`,`thread/resume` 可跨进程续跑。
+- 运行目录 `runs/<thread-id>/`:
+  - `events.jsonl` — 全部原始消息(审计用)
+  - `feed.log` — 可读事件行(stdout 同款)
+  - `mailbox.jsonl` — 操作指令(Claude 追加,watcher 消费)
+  - `approvals.jsonl` — 审批请求与决定
+  - `watcher.pid` / `meta.json` / `turn-<id>.diff`
+- 注意:`codex app-server proxy` 实测不转发 JSONL,所以用嵌入式 `--listen stdio://`;
+  不需要依赖共享 daemon(`app-server daemon` 是桌面端/TUI 用的)。
+
+## 命令速查
+
+```bash
+# 新线程 + 一个 turn(前台流式,结束退出)
+python3 codex-drive.py run --cwd DIR --prompt "..." --name bridge/<task>
+
+# 常驻 watcher(turn 结束后仍接受 mailbox 指令)
+python3 codex-drive.py run --cwd DIR --prompt "..." --name bridge/<task> --watch
+
+# 跨进程续跑已有线程
+python3 codex-drive.py run --thread <id> --prompt "..."
+
+# 运行中控制(watcher 存活时经 mailbox,否则直连 daemon)
+python3 codex-drive.py steer <id> "文字"      # 同一 turn 内插话
+python3 codex-drive.py interrupt <id>          # 中断当前 turn
+python3 codex-drive.py compact <id>            # 手动压缩上下文
+python3 codex-drive.py send <id> "文字"        # 空闲线程开新 turn
+python3 codex-drive.py status <id>             # 线程状态
+python3 codex-drive.py threads [--all]         # 列出线程(默认只看 bridge/)
+python3 codex-drive.py stop <id>               # 停 watcher
+```
+
+常用参数:`--sandbox read-only|workspace-write|danger-full-access`(默认 workspace-write)、
+`--approval on-request|never|untrusted`(默认 on-request)、`--reviewer user`(审批送给我们)、
+`--model`、`--effort`、`--network`、`--approval-timeout`(默认 120s,超时默认拒绝)、
+`--approval-mode ask|accept|deny`、`--verbose`、`--deltas`、`--stream-output`。
+
+## 指定模型与推理强度
+
+- `--model <slug>`:指定模型(默认为 config.toml 中的 `hack/deepseek-v4-1-flash-261017`)。
+- `--effort <level>`:指定推理强度;不传时沿用 config(CLI 与 app-server 实测默认 `max`)。
+- 只能用 magpie 模型目录为该模型声明的档位:v4.1-flash 为 **low / high / max / ultra**,
+  **没有 medium**(想要"中间档"用 high);`codex debug models` 可查任意模型的档位。
+- 续跑同样可指定:`run --thread <id> --model ... --effort ...`(对下一轮生效)。
+- mailbox 的 `send`/`steer` **不会**改强度;要换强度须停掉 watcher 后重新 `run --thread`。
+
+用户对 Claude 的固定说法(可直接复制):
+
+    用 codex-bridge 操控 codex 做这个任务:<任务>。
+    工作目录:<路径>。
+    这次用模型 <slug>,推理强度用 <low|high|max|ultra>。
+    全程实时审查,按 README 的信任协议来。
+
+## 网络沙箱(--network)
+
+- 默认线程沙箱 `networkAccess=False`:codex 执行的 shell 命令**无法联网**(含 127.0.0.1),
+  所以下载数据集、pip 安装、调用本地网关(127.0.0.1:3425)会失败或触发审批请求。
+- 模型调用本身不受影响(发生在沙箱外,codex 与 magpie 的通信照常)。
+- 需要联网的任务:启动时加 `--network`。驱动会复制该线程当前的 sandbox 策略,
+  仅把 `networkAccess` 翻成 true,作为 turn 级 `sandboxPolicy` 传给 `turn/start`——
+  **只对本任务生效**,不改 config.toml,不影响 TUI/桌面端或其他线程。
+- 开启后普通联网命令不再逐一审批;越界写入等其余沙箱规则仍然有效。
+- **操作约定**:检索、下载论文/数据集、调本地网关、跑实验这类需要联网的任务,
+  由 Claude 在启动时自动加 `--network`,用户无需指定;纯写作/本地任务保持断网。
+- 注:实测 app-server 线程**没有原生 `web_search` 工具**(模型回复 `NO-SEARCH-TOOL`,
+  magpie 目录的 `supports_search_tool=true` 未真正接通)。codex 的检索需通过 shell 命令
+  (curl 等)+ `--network`;或由 Claude 用自己的 WebSearch 检索后把结果存成本地文件交给 codex。
+
+## mailbox 指令(每行一个 JSON)
+
+```json
+{"op":"approve","id":"<APPROVAL_REQ 里的 key>","decision":"accept|acceptForSession|decline|cancel"}
+{"op":"approve","id":"...","decision":"accept","answers":{"<questionId>":"..."}}
+{"op":"steer","text":"..."}
+{"op":"interrupt"}
+{"op":"compact"}
+{"op":"send","text":"..."}
+{"op":"status"}
+{"op":"stop"}
+```
+
+## feed.log 事件速查
+
+| 行 | 含义 |
+|---|---|
+| `THREAD created/resumed/status=` | 线程生命周期 |
+| `TURN started/completed status=` | turn 生命周期(completed/failed/interrupted) |
+| `CMD start cmd=... cwd=...` / `CMD end status= exit= dur=` | 命令执行(失败时附输出 tail) |
+| `FILE start/end paths=` + `FILE changes`(verbose) | 文件改动 |
+| `DIFF updated ... (saved turn-<id>.diff)` | 本轮累计 diff 已保存 |
+| `AGENT: ...` | codex 最终/中间消息全文 |
+| `REASONING ...` | 推理摘要(截断 600 字符) |
+| `PLAN ...` | 计划更新 |
+| `APPROVAL_REQ key=... method=...` | 待审批请求(见下) |
+| `APPROVAL_SENT key=... decision=...` / `APPROVAL_TIMEOUT` | 审批结果 |
+| `COMPACT requested` / `CONTEXT compacted` / `COMPACTED` | 压缩 |
+| `STEER accepted turn=` / `INTERRUPT requested` | 插话/中断 |
+| `ERROR willRetry=` / `WARN` | 错误与警告 |
+| `CONNECTION closed` | app-server 子进程退出(用 `run --thread` 恢复) |
+
+## 操作员信任协议(Claude 执行)
+
+1. 任务简报:目标 / 约束 / 验收标准;选 `--cwd` 与 sandbox;产物目录遵循
+   `~/.codex/AGENTS.md`(`/Users/mac/codex projects/<任务名>/{work,outputs}/`)。
+2. 后台启动 watcher,盯高信号事件:命令执行、文件改动、审批请求、错误、turn 完成;
+   需要细节时读 `events.jsonl`。
+3. 审查每一步:命令是否偏离任务、diff 是否合理;跑偏 `steer`,危险/严重偏离 `interrupt`。
+4. 上下文变长 `compact`;Claude 自己也按需压缩自己的上下文。
+5. **不信任 codex 自述**:每轮结束独立跑 `git diff`、测试、读产物验证;不通过 `send` 下一轮。
+6. 敏感操作(删除关键文件、git push、装包、越界写入、网络提权)转问用户;
+   用户不在场默认拒绝。`danger-full-access` 仅在用户明确要求时使用。
+7. 收尾汇报:做了什么 / 亲自验证了什么 / 哪些没验证;保留 `runs/` 审计日志。
+
+## 回退:无 daemon 的无头模式
+
+```bash
+codex exec --json --sandbox workspace-write -C DIR "任务"          # JSONL 事件流
+codex exec resume <session-id> "纠正/继续"                          # 续跑(不能中途插话)
+codex exec review                                                  # 代码审查
+```
+
+事件:`thread.started` / `turn.started` / `item.started|completed` / `turn.completed` /
+`turn.failed` / `error`。此模式不支持 steer/interrupt/compact/审批代理。
+
+## 故障排查
+
+- **magpie 网关**:`lsof -nP -iTCP:3425 -sTCP:LISTEN`;挂了先恢复网关,codex 的每次模型调用都走它。
+- `codex login status` 显示 Not logged in 是正常的(自定义 provider 用 bearer token)。
+- `thread/resume` 的 "Full-history hydration is deprecated" 提示无害(仅 verbose 显示)。
+- app-server 子进程崩溃:feed 出现 `CONNECTION closed`,直接 `run --thread <id>` 恢复。
+- 协议参考:`runs/schema/`(`codex app-server generate-json-schema` 生成)。
+
+## 已验证(2026-12-13)
+
+- 冒烟:`run` 实时事件流 + 文件创建 + turn 完成
+- `steer`:20s 长任务中插话,同一 turn 被采纳(创建了两个文件)
+- `interrupt`:`sleep 30` 中中断,turn status=interrupted,后续文件未创建
+- `compact`:触发 compaction turn,`contextCompaction` item 完成
+- 审批:fileChange 拒绝/放行、命令提权拒绝、重复请求全部生效;拒绝后文件未创建、放行后文件创建
+- `send`/`status`/`threads`/`stop`:正常
+- 跨进程 `run --thread` 恢复并正确更新文件
+- 网络沙箱:`--network` 下沙箱内 `curl 127.0.0.1:3425` 返回 HTTP 200;不开时同一命令 EXIT=7(连本地网关也拦截)
+- 模型/强度:CLI 与 app-server 新建会话默认 `max`;显式 `--effort` 覆盖生效(一次误传 high 的案例已复盘)
