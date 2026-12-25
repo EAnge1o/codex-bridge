@@ -6,28 +6,40 @@
 
 [English](README.md) | **简体中文**
 
-> **让 Claude 操控 Codex。** 实时看它执行、中途插话、代理审批、保留审计日志——并且支持任何模型 provider,包括第三方 API Key 和本地网关。
+<p align="center"><img src="assets/poster.webp" alt="Any agent can operate Codex" width="900"></p>
 
-大多数 Codex 封装只是"发一个 prompt"。**codex-bridge 是一层操作员(operator)**:它把
-codex CLI 会话变成 AI 可以实时观看和控制的进程。Claude Code 是参考操作员,但驱动本身是
-一个普通 CLI——**任何 agent、脚本或人都能用**。
+> **任何 agent 都能操控 Codex。** 给它一句指令,它就能直接和 Codex 对话:派任务、看实时输出、检查结果、反复验证——Agent 是大脑,Codex 干活。
+
+大多数 Codex 封装只是"发一个 prompt 就等结果"。**codex-bridge 是一层操作员(operator)**:
+任何能执行 shell 的 agent 都能直接和一个 Codex 会话对话——派活、实时看每条命令和 diff、
+中途插话或打断、代理审批、检查结果并纠正。Claude Code 是参考操作员,但没有任何 Claude
+专属依赖。
 
 ## 特色
 
-- 🧠 **AI 在环里,不是纯自动化。** Claude 实时读事件流、审查每条命令和 diff,在错误累积前
-  插话或中断。
-- 🤝 **与具体 agent 无关。** 任何能执行 shell 的 agent 都能驱动同一套命令;文中的信任协议
-  是写给 Claude 的,但没有任何 Claude 专属依赖。
+- 🧠 **任何 agent 都能当操作员。** Claude Code、其他 agent、脚本或你本人,用的都是同一套
+  CLI。Agent 是大脑,Codex 干活。
+- 🗣 **是对话,不是一次性 prompt。** 派任务、看实时输出、中途插话、审批、检查结果,直到
+  结果正确。
+- 👀 **终端实时观看。** 每条命令、diff 和消息都实时可见。
 - 🔑 **自带 provider。** Codex 可以在 `~/.codex/config.toml` 里指向 OpenAI、第三方
   OpenAI 兼容 API Key、本地网关或代理。桥不接触任何凭据、自己不调用模型 API,也不要求
   OpenAI 登录;监督它的 agent 同样可以跑在任意 provider 上。
-- 👀 **终端实时观看。** 一条命令看 Codex 正在做什么:
-  ```bash
-  cd runs && tail -f "$(ls -t */feed.log | head -1)"
-  ```
 - 🕹 **真正的控制。** 插话、中断、压缩上下文、批准/拒绝工具调用,并能在另一个进程里带着
   原策略续跑线程。
 - 🧾 **可审计。** 原始 JSONL 事件、可读 feed、逐轮 diff、审批、token 用量都在 `runs/` 下。
+
+## 对话循环
+
+给它一句指令,它就会直接和 Codex 对话:
+
+1. **派活**:把任务交给一个 Codex 线程。
+2. **盯输出**:实时看命令、文件改动和消息。
+3. **介入**:跑偏时 steer、interrupt 或审批。
+4. **验收**:检查 diff、重跑测试。
+5. **迭代**:直到结果正确。
+
+这个循环才是重点:agent 监督,Codex 执行。
 
 ## 实时观看
 

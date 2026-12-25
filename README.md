@@ -6,33 +6,44 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-> **Claude operates Codex.** Watch every command live, steer mid-turn, approve tool calls,
-> and keep an audit trail — with any model provider, including third-party API keys and
-> local gateways.
+<p align="center"><img src="assets/poster.webp" alt="Any agent can operate Codex" width="900"></p>
 
-Most Codex wrappers just send a prompt. **codex-bridge is an operator layer**: it turns a
-codex CLI session into something an AI supervisor can watch and control in real time.
-Claude Code is the reference operator, but the driver is a plain CLI — **any agent, script,
-or human can use it**.
+> **Any agent can operate Codex.** Give it one instruction; it talks to Codex, assigns
+> tasks, watches the live output, and verifies the results — round after round. Your agent
+> is the brain; Codex does the work.
+
+Most Codex wrappers send a prompt and hope. **codex-bridge is an operator layer**: any
+shell-capable agent can talk to a Codex session directly — assign work, read every command
+and diff as it happens, steer or interrupt, approve tool calls, check results, and correct.
+Claude Code is the reference operator, but nothing is Claude-specific.
 
 ## What's different
 
-- 🧠 **AI in the loop, not just automation.** Claude reads the live event stream, reviews
-  every command and diff, and steers or interrupts before bad work compounds.
-- 🤝 **Agent-agnostic.** Any shell-capable agent can drive the same commands. The included
-  trust protocol is written for Claude, but nothing is Claude-specific.
+- 🧠 **Any agent is the operator.** Claude Code, another agent, a script, or you — the same
+  CLI. The agent is the brain; Codex does the work.
+- 🗣 **A conversation, not a one-shot prompt.** Send tasks, watch live output, steer
+  mid-turn, approve, check the result, and iterate until it is correct.
+- 👀 **Live terminal view.** Watch every command, diff, and message as it happens.
 - 🔑 **Bring your own provider.** Codex can point at OpenAI, a third-party
   OpenAI-compatible API key, or a local gateway in `~/.codex/config.toml`. The bridge
   never touches credentials, never calls a model API itself, and does not require an
   OpenAI login. Your supervising agent can run on any provider too.
-- 👀 **Live terminal view.** One command shows everything Codex is doing as it happens:
-  ```bash
-  cd runs && tail -f "$(ls -t */feed.log | head -1)"
-  ```
 - 🕹 **Real control.** Steer the active turn, interrupt it, compact context, approve or
   deny tool calls, and resume a thread in another process with its policy intact.
 - 🧾 **Audit-ready.** Raw JSONL events, a readable feed, per-turn diffs, approvals, and
   token usage are all kept under `runs/`.
+
+## The conversation loop
+
+Give your agent one instruction. It then talks to Codex directly:
+
+1. **Assign** the task to a Codex thread.
+2. **Watch** commands, file changes, and messages live.
+3. **Steer, interrupt, or approve** when something is off.
+4. **Check** the result — inspect diffs, re-run tests.
+5. **Repeat** until the work is correct.
+
+That loop is the point: the agent supervises, Codex executes.
 
 ## Watch it live
 
